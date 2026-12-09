@@ -1,71 +1,58 @@
-# LiveTranslate
+# LiveTranslate (Enhanced Fork)
 
 **English** | [中文](README_zh.md)
 
-Real-time audio translation for Windows. Captures system audio (WASAPI loopback) and optional microphone input, runs ASR, translates via LLM API, and displays results in a transparent overlay.
+An actively enhanced fork of [TheDeathDragon/LiveTranslate](https://github.com/TheDeathDragon/LiveTranslate) — a real-time Windows audio translation and live speech-to-speech dubbing tool. It captures **a specific Edge browser tab** or system audio (WASAPI loopback) plus optional microphone input, runs low-latency VAD + multi-engine ASR, translates via streaming LLM APIs, and outputs **transparent floating subtitles alongside real-time TTS voice playback**.
 
-Works with any system audio — videos, livestreams, voice chat. No player modifications needed.
+Ideal for watching foreign livestreams, videos, anime, online meetings, and voice conversations — no player modifications required.
 
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue)
-![Windows](https://img.shields.io/badge/Platform-Windows-0078d4)
+![Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078d4)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
-## Screenshot
+## Key Enhancements in This Fork
 
-![LiveTranslate](screenshot/en.png)
-
-## Video
-
-[![Install & Demo](https://img.shields.io/badge/Bilibili-Install%20%26%20Demo-00A1D6?logo=bilibili)](https://www.bilibili.com/video/BV1K2Awz6Euw)
-
-## Features
-
-- **Real-time pipeline**: System audio → VAD → ASR → LLM translation → overlay
-- **Multiple ASR engines**: faster-whisper, SenseVoice, FunASR Nano, Anime-Whisper
-- **Remote ASR**: offload speech recognition to a GPU machine over HTTP — see [REMOTE_ASR.md](REMOTE_ASR.md)
-- **Any OpenAI-compatible API**: DeepSeek, Grok, Qwen, GPT, Ollama, vLLM, etc.
-- **Streaming translation display**: Real-time character-by-character translation output
-- **Per-model settings**: Streaming, structured output (JSON), context history, disable thinking
-- **Microphone mix-in**: Optionally mix microphone input with system audio for ASR
-- **Low-latency VAD**: 32ms chunks + Silero VAD with adaptive silence detection
-- **Transparent overlay**: Always-on-top, click-through, draggable, 14 color themes
-- **CUDA acceleration**: GPU-accelerated ASR inference
-- **Auto model management**: Setup wizard, ModelScope / HuggingFace dual sources
-- **Built-in benchmark**: Compare translation model speed and quality
-
-## Changelog
-
-See [English Changelog](i18n/CHANGELOG_en.md) | [中文更新日志](i18n/CHANGELOG_zh.md)
+- **Pluggable Real-Time TTS Voice Output (Multi-Provider + Voice/Model Hot-Switch)**
+  - **DeepSeek TTS** (`POST /v1/tools/tts` streaming 24kHz PCM, `Stella` / `Tide` voices, optional same-origin translation API key reuse);
+  - **Fish Audio** (`s3-pro` / `s3-pro-free` / `s2.1-pro` / `s2-pro` / `drama-3` / `s1` live model switcher, **one-click account voice discovery** with human-readable titles, and context-aware inline emotion/tone cues);
+  - **OpenAI-Compatible TTS** (`/audio/speech` for OpenAI, SiliconFlow, GPT-SoVITS, Fish-Speech, Kokoro, IndexTTS, etc.) and **Local HTTP TTS**;
+  - Bounded playback queue policies (`drop_oldest`, `interrupt`, `keep_all`), selectable WASAPI output device, volume (0%–200%), speech rate (0.7×–1.6×), optional **audio-synced subtitle display**, and a **WASAPI loopback echo guard**.
+- **Edge Single-Tab Audio Capture + Automatic TTS Tab Mute**
+  - Ships with a lightweight local Manifest V3 extension (`edge_tab_extension/`) using `AudioWorklet` over localhost WebSocket (`127.0.0.1:8799`, zero external telemetry);
+  - Captures audio from only the selected browser tab without mixing in system notifications or other apps;
+  - **Automatic Mute Sync**: when live TTS is enabled, the captured tab is muted locally for you while full-volume audio continues streaming to VAD/ASR/Translation; pausing, disabling TTS, or exiting automatically restores tab sound. See [README_EDGE_TAB.md](README_EDGE_TAB.md).
+- **New VAD & ASR Backends + Low-Voice / Whisper Optimization**
+  - Added **Whisper-VAD (ONNX)** background batched VAD backend, plus Silero energy-assisted fallback and lightweight AGC for soft/whispered speech;
+  - Added **Kotoba-Whisper v2.2** (Japanese long-form ASR) alongside `faster-whisper`, `FunASR (SenseVoice / FunASR Nano)`, `Anime-Whisper`, and `Remote Whisper`;
+  - Fixed unintended ASR worker restarts when toggling unrelated settings while ASR is busy.
+- **Translation Performance & Custom App Icon**
+  - Added repeat-utterance caching, streaming UI throttling, refined thinking-mode toggles, and a custom multi-resolution desktop/window/tray icon.
 
 ## Requirements
 
-- **OS**: Windows 10/11
-- **Python**: 3.10–3.12 (or use the portable build)
-- **GPU** (recommended): NVIDIA + CUDA 12.6 (Blackwell GPUs like RTX 50xx require CUDA 12.8)
-- **Network**: Access to a translation API
+- **OS**: Windows 10 / 11 (64-bit)
+- **Python**: 3.10–3.12 (not required if using the portable Release zip)
+- **GPU** (recommended): NVIDIA + CUDA 12.6 (Blackwell / RTX 50xx uses CUDA 12.8; CPU-only also works)
+- **Network**: Access to your translation API and cloud TTS API (local models/TTS work offline)
+
+---
 
 ## Quick Start
 
-### Portable build (no Python required, recommended for non-developers)
+### Portable Build (Recommended — No Python Required)
 
-Download `LiveTranslate-portable-*.zip` from [Releases](https://github.com/TheDeathDragon/LiveTranslate/releases), unzip, and double-click **`start.bat`**. The first run auto-downloads a portable Python 3.12 and installs GPU-aware dependencies — no Python installation needed.
+1. Download the latest **`LiveTranslate-portable-*.zip`** from [Releases](https://github.com/Dlinsheng/LiveTranslate/releases).
+2. Extract to a folder (e.g., `D:\LiveTranslate`).
+3. Double-click **`start.bat`** — first launch automatically downloads portable Python 3.12 via bundled `uv` and installs GPU-aware PyTorch and all dependencies locally inside the folder.
 
-### From source
+### From Source
 
 ```bash
-git clone https://github.com/TheDeathDragon/LiveTranslate.git
+git clone https://github.com/Dlinsheng/LiveTranslate.git
 cd LiveTranslate
 ```
 
-Double-click **`install.bat`** — the installer will:
-1. Detect Python 3.10–3.12 (auto-install via winget if missing)
-2. Create a virtual environment
-3. Auto-detect NVIDIA GPU and let you choose CUDA / CPU PyTorch
-4. Install all dependencies
-
-Then double-click **`start.bat`** to launch.
-
-To update, double-click **`update.bat`** — it will pull the latest code and update dependencies (auto-installs Git via winget if missing).
+Double-click **`install.bat`** to set up `.venv`, then double-click **`start.bat`** to launch.
 
 <details>
 <summary>Manual install</summary>
@@ -75,12 +62,13 @@ python -m venv .venv
 .venv\Scripts\activate
 
 # PyTorch (choose one)
-pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu126  # CUDA
-pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu128  # CUDA (RTX 50xx)
+pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu126  # CUDA 12.6
+pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu128  # CUDA 12.8 (RTX 50xx)
 pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu    # CPU only
 
 # Dependencies
 pip install -r requirements.txt
+pip install "yasbd-lib>=0.15,<1.0"
 
 # Launch
 .venv\Scripts\python.exe main.py
@@ -88,64 +76,40 @@ pip install -r requirements.txt
 
 </details>
 
-## First Launch
+---
 
-1. Setup wizard appears — choose download source (ModelScope / HuggingFace) and cache path
-2. Silero VAD + SenseVoice models download automatically (~1GB)
-3. Main UI appears when ready
+## Usage Guide
 
-## Translation API
-
-Settings → Translation tab:
-
-| Parameter | Example |
-|-----------|---------|
-| API Base | `https://api.deepseek.com/v1` |
-| API Key | Your key |
-| Model | `deepseek-chat` |
-| Proxy | `none` / `system` / custom URL |
+1. **First Launch & Translation API**: Complete the setup wizard (choose ModelScope or HuggingFace), then add any OpenAI-compatible API in **Settings → Translation**.
+2. **Edge Tab Audio Capture** (recommended for TTS mode):
+   - Open `edge://extensions`, enable **Developer mode**, click **Load unpacked**, and select `edge_tab_extension/`.
+   - In **Settings → VAD / ASR**, switch **Audio Source** to **Edge Tab Audio**.
+   - Click the extension icon in Edge, choose your video/stream tab, and click **Start Capture**.
+3. **Real-Time TTS Output**:
+   - Open **Settings → TTS** to configure **DeepSeek TTS**, **Fish Audio** (click **Fetch account voices** to load all trained voices automatically, and hot-switch models like `s3-pro` / `drama-3`), **OpenAI-compatible TTS**, or **Local HTTP TTS**.
+   - Click **Test TTS** to verify playback.
+   - Enable **Mute the captured Edge tab while live TTS is enabled**, then toggle **`TTS`** from the overlay bar or tray menu.
 
 ## Architecture
 
-```
-Audio (WASAPI 32ms) → VAD (Silero) → ASR → LLM Translation → Overlay
-         ↑ optional mic mix-in
-```
-
-```
-main.py                 Entry point & pipeline
-├── audio_capture.py    WASAPI loopback + mic mix-in
-├── vad_processor.py    Silero VAD
-├── asr_engine.py       faster-whisper backend
-├── asr_funasr.py       Unified FunASR model selector backend
-├── asr_sensevoice.py   SenseVoice backend
-├── asr_funasr_nano.py  FunASR Nano backend
-├── asr_anime_whisper.py Anime-Whisper backend (ja anime/galgame)
-├── asr_remote.py        Remote Whisper client (→ asr_server.py, see REMOTE_ASR.md)
-├── translator.py       OpenAI-compatible client (streaming, JSON schema, context)
-├── model_manager.py    Model download & cache
-├── subtitle_overlay.py PyQt6 overlay
-├── control_panel.py    Settings UI (7 tabs)
-├── dialogs.py          Wizard, download & model config dialogs
-└── benchmark.py        Translation benchmark
+```text
+System Audio (WASAPI 32ms) / Edge Tab Audio (AudioWorklet → WS 127.0.0.1:8799)
+    ↓ (+ optional mic mix-in)
+VAD (Silero / Whisper-VAD ONNX)
+    ↓
+ASR (faster-whisper / FunASR / Anime-Whisper / Kotoba-Whisper / Remote)
+    ↓
+Streaming LLM Translation (OpenAI-compatible API)
+    ├──→ Floating Overlay / Standalone Subtitle Window
+    └──→ Pluggable TTS Engine (DeepSeek / Fish Audio / OpenAI-compat / Local HTTP) → WASAPI Output
+         └──(when active)→ Bidirectional WS mute control to Edge extension
 ```
 
 ## Acknowledgements
 
-- [faster-whisper](https://github.com/SYSTRAN/faster-whisper) — Whisper inference via CTranslate2
-- [FunASR](https://github.com/modelscope/FunASR) — SenseVoice / Fun-ASR-Nano
-- [Anime-Whisper](https://huggingface.co/litagin/anime-whisper) — Japanese anime/galgame ASR
-- [Silero VAD](https://github.com/snakers4/silero-vad) — Voice activity detection
-
-## Star History
-
-<a href="https://www.star-history.com/?repos=TheDeathDragon%2FLiveTranslate&type=date&legend=top-left">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=TheDeathDragon/LiveTranslate&type=date&theme=dark&legend=top-left&sealed_token=0t-kzcN9leqL-yaHdKcBdHLdLlE6NNHa48RpsLvUM3u2fOiZOYqWfjgplXxAtjk1ZJciSAbzI3gZ4PQqqHrOv4abM1CpOomUymVX6J1zPN-3Ygu0-Xr8Kpj3Xt8jWS05B4tTpuNSmoYqyHipPvKC7lxGfLcOF_zctjqvOka-j9gYWct0oQyJnGjdcZxY" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=TheDeathDragon/LiveTranslate&type=date&legend=top-left&sealed_token=0t-kzcN9leqL-yaHdKcBdHLdLlE6NNHa48RpsLvUM3u2fOiZOYqWfjgplXxAtjk1ZJciSAbzI3gZ4PQqqHrOv4abM1CpOomUymVX6J1zPN-3Ygu0-Xr8Kpj3Xt8jWS05B4tTpuNSmoYqyHipPvKC7lxGfLcOF_zctjqvOka-j9gYWct0oQyJnGjdcZxY" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=TheDeathDragon/LiveTranslate&type=date&legend=top-left&sealed_token=0t-kzcN9leqL-yaHdKcBdHLdLlE6NNHa48RpsLvUM3u2fOiZOYqWfjgplXxAtjk1ZJciSAbzI3gZ4PQqqHrOv4abM1CpOomUymVX6J1zPN-3Ygu0-Xr8Kpj3Xt8jWS05B4tTpuNSmoYqyHipPvKC7lxGfLcOF_zctjqvOka-j9gYWct0oQyJnGjdcZxY" />
- </picture>
-</a>
+- [TheDeathDragon/LiveTranslate](https://github.com/TheDeathDragon/LiveTranslate) — Original upstream project
+- [faster-whisper](https://github.com/SYSTRAN/faster-whisper), [FunASR](https://github.com/modelscope/FunASR), [Anime-Whisper](https://huggingface.co/litagin/anime-whisper), [Kotoba-Whisper](https://huggingface.co/kotoba-tech/kotoba-whisper-v2.2), [Silero VAD](https://github.com/snakers4/silero-vad)
+- [DeepSeek TTS](https://api-docs.deepseek.com/) & [Fish Audio](https://docs.fish.audio/)
 
 ## License
 

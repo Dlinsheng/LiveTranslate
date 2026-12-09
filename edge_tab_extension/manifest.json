@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "LiveTranslate Edge Tab Audio",
+  "version": "1.0.0",
+  "description": "将指定 Edge 标签页的音频以 16kHz 单声道 PCM 推送到本机 LiveTranslate（127.0.0.1:8799），仅本机通信。",
+  "permissions": ["tabCapture", "tabs", "activeTab", "offscreen", "storage"],
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+Y"
+      },
+      "description": "打开 LiveTranslate 标签页捕获弹窗"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "LiveTranslate 标签页音频",
+    "default_popup": "popup.html"
+  }
+}

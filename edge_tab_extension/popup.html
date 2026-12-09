@@ -1,0 +1,48 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font-family: "Microsoft YaHei", "Segoe UI", sans-serif; width: 360px; margin: 0; padding: 12px; }
+  h3 { margin: 0 0 8px 0; font-size: 14px; }
+  #tabs { max-height: 240px; overflow-y: auto; border: 1px solid #ddd; border-radius: 6px; margin-bottom: 8px; }
+  .tab { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 1px solid #eee; cursor: pointer; font-size: 12px; }
+  .tab:last-child { border-bottom: none; }
+  .tab:hover { background: #f3f6ff; }
+  .tab .title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; font-size: 12px; }
+  .row input { width: 80px; }
+  button { width: 100%; margin-bottom: 6px; padding: 6px; font-size: 13px; cursor: pointer; }
+  #start { background: #3c82f0; color: #fff; border: none; border-radius: 6px; }
+  #stop { background: #eee; color: #333; border: 1px solid #ccc; border-radius: 6px; }
+  #status { font-size: 12px; color: #555; min-height: 32px; word-break: break-all; }
+  #status.ok { color: #1a7f37; }
+  #status.err { color: #c0392b; }
+  .empty { padding: 10px; font-size: 12px; color: #999; text-align: center; }
+</style>
+</head>
+<body>
+  <h3>LiveTranslate 标签页音频</h3>
+  <div id="tabs"><div class="empty">正在读取标签页…</div></div>
+  <div class="row">
+    <label>WS 端口</label>
+    <input id="port" type="number" value="8799" min="1" max="65535" />
+    <span style="color:#999">默认 8799</span>
+  </div>
+  <div class="row">
+    <input id="playThrough" type="checkbox" checked />
+    <label for="playThrough">静音标签页，改由扩展回放（48kHz 全质量）</label>
+  </div>
+  <div class="row">
+    <label>耳机音量</label>
+    <input id="volume" type="range" min="0" max="100" value="90" />
+    <span id="volumeLabel">90%</span>
+  </div>
+  <div style="font-size:11px;color:#888;margin-bottom:8px;">默认勾选：捕获时标签页原声由浏览器接管，扩展以 48kHz 全质量回放到耳机（推荐）。取消勾选则捕获期间听不到标签页声音（仅出字幕）。</div>
+  <button id="start">开始捕获所选标签页</button>
+  <button id="stop">停止捕获</button>
+  <div id="status"></div>
+  <div id="ttsStatus" class="row" style="display:none; color:#0b6e4f; font-size:12px;">TTS 静音中（原声已静音，音频持续传输）</div>
+  <script src="popup.js"></script>
+</body>
+</html>

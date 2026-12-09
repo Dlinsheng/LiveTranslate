@@ -10,6 +10,13 @@ import threading
 import queue
 import gc
 from concurrent.futures import ThreadPoolExecutor
+
+# Whisper 在纯静音/音乐段上会「幻听」出的固定短语。整段输出恰好是其中之一时才判噪声；
+# 不要用「长度短」当判据——短≠噪声，音声里大量真台词本身就是「ん…」「ちゅっ…」这种长度。
+_NOISE_HALLUCINATIONS = frozenset({
+    "ごちそう", "ベース", "ご視聴ありがとうございました", "チャンネル登録",
+    "おやすみなさい", "おめでとうございます", "お待たせしました",
+})
 import yaml
 import time
 import numpy as np
@@ -45,6 +52,7 @@ from vad_processor import VADProcessor
 from asr_client import ASRClient, ASRWorkerError, ASRWorkerExited, ASRWorkerTimeout
 from translator import Translator, RepetitionError
 from transcript_writer import TranscriptWriter
+from tts_engine import TTSManager, load_tts_settings, resolve_tts_profile
 
 from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QMenu, QDialog, QMessageBox
 from PyQt6.QtGui import (
@@ -57,7 +65,7 @@ from PyQt6.QtGui import (
     QFont,
     QFontDatabase,
 )
-from PyQt6.QtCore import QTimer, Qt
+from PyQt6.QtCore import QObject, QTimer, Qt, pyqtSignal, pyqtSlot
 
 from subtitle_overlay import SubtitleOverlay
 from subtitle_window import SubtitleWindow
@@ -135,6 +143,14 @@ log = logging.getLogger("LiveTranslate")
 
 
 def create_app_icon() -> QIcon:
+    base_dir = Path(__file__).parent
+    for icon_name in ("app_icon.ico", "app_icon.png"):
+        icon_path = base_dir / icon_name
+        if icon_path.is_file():
+            icon = QIcon(str(icon_path))
+            if not icon.isNull():
+                return icon
+
     pix = QPixmap(64, 64)
     pix.fill(QColor(0, 0, 0, 0))
     p = QPainter(pix)
@@ -155,11 +171,15 @@ def load_config():
         return yaml.safe_load(f)
 
 
-class LiveTranslateApp:
-    def __init__(self, config):
+class LiveTranslateApp(QObject):
+    _subtitle_ready = pyqtSignal(str, object, bool)
+
+    def __init__(self, config, saved=None):
+        super().__init__()
         self._config = config
         self._running = False
         self._paused = False
+        self._stopped = False
         self._asr_ready = False  # True when ASR model is loaded
 
         self._audio = AudioCapture(
@@ -224,10 +244,19 @@ class LiveTranslateApp:
         self._overlay = None
         self._subwin = None
         self._panel = None
+        self._tts_action = None
+        self._tts_settings = load_tts_settings(config, saved)
+        self._translation_models = (saved or {}).get("models", [config["translation"]])
+        self._tts = TTSManager()
+        self._apply_tts_profile()
+        self._sync_tts_capture()
+        self._subtitle_ready.connect(self._show_translated_subtitle, Qt.ConnectionType.QueuedConnection)
         self._capture_thread = None
         self._asr_thread = None
         self._asr_queue = queue.Queue(maxsize=16)
         self._tl_executor = ThreadPoolExecutor(max_workers=8)
+        # Primary translation workers can wait for these results without filling their own pool.
+        self._extra_tl_executor = ThreadPoolExecutor(max_workers=8)
 
         self._transcript = TranscriptWriter(Path(__file__).parent / "transcripts")
 
@@ -267,6 +296,8 @@ class LiveTranslateApp:
 
     def set_overlay(self, overlay: SubtitleOverlay):
         self._overlay = overlay
+        overlay.set_tts_enabled(self._tts_settings["tts_enabled"])
+        overlay.tts_toggled.connect(self._set_tts_enabled)
 
     def set_subtitle_window(self, subwin: SubtitleWindow):
         self._subwin = subwin
@@ -276,8 +307,60 @@ class LiveTranslateApp:
         panel.settings_changed.connect(self._on_settings_changed)
         panel.model_changed.connect(self._on_model_changed)
         panel.models_list_changed.connect(self._on_models_list_changed)
+        panel.tts_settings_changed.connect(self._on_tts_settings_changed)
+        panel.tts_profile_changed.connect(self._on_tts_settings_changed)
+        panel.tts_test_requested.connect(self._on_tts_test_requested)
+        settings = panel.get_settings()
+        self._translation_models = settings["models"]
+        self._on_tts_settings_changed(settings)
+
+    def set_tts_action(self, action: QAction):
+        self._tts_action = action
+        action.setChecked(self._tts_settings["tts_enabled"])
+        action.triggered.connect(self._set_tts_enabled)
+
+    def _set_tts_enabled(self, enabled: bool):
+        self._panel.set_tts_enabled(enabled)
+
+    def _on_tts_settings_changed(self, settings):
+        self._tts_settings = load_tts_settings(self._config, settings)
+        self._apply_tts_profile()
+        self._sync_tts_capture()
+        enabled = self._tts_settings["tts_enabled"]
+        if self._overlay:
+            self._overlay.set_tts_enabled(enabled)
+        if self._tts_action:
+            self._tts_action.setChecked(enabled)
+
+    def _apply_tts_profile(self):
+        settings = self._tts_settings
+        profile = settings["tts_profiles"][settings["tts_active_profile"]]
+        self._tts.update_config(
+            resolve_tts_profile(profile, self._translation_models),
+            device=settings["tts_output_device"],
+            volume=settings["tts_volume"],
+            speed=settings["tts_speed"],
+            queue_policy=settings["tts_queue_policy"],
+        )
+
+    def _sync_tts_capture(self):
+        settings = self._tts_settings
+        source = self._audio._audio_source
+        live_tts = self._running and not self._paused and settings["tts_enabled"]
+        self._audio.set_tab_tts_mute(live_tts and source == "edge_tab" and settings["tts_mute_tab"])
+        self._audio.set_loopback_mute_gate(
+            self._tts.loopback_gate if source == "system" and settings["tts_loopback_guard"] else None
+        )
+        self._tts.set_enabled(live_tts)
+
+    def _on_tts_test_requested(self):
+        result = self._panel.tts_test_result
+        if not self._tts.speak_test(t("tts_test_sample"), on_finished=result.emit):
+            result.emit("cancelled", "")
 
     def _on_models_list_changed(self, models: list, active_idx: int):
+        self._translation_models = models
+        self._apply_tts_profile()
         if self._overlay:
             self._overlay.set_models(models, active_idx)
 
@@ -317,6 +400,15 @@ class LiveTranslateApp:
                     self._overlay.update_monitor(0.0, 0.0)
         if "mic_device" in settings:
             self._audio.set_mic_device(settings["mic_device"])
+        if "audio_source" in settings:
+            old_source = self._audio._audio_source
+            self._audio.set_source(settings["audio_source"])
+            self._sync_tts_capture()
+            if old_source != self._audio._audio_source:
+                self._vad.flush()
+                self._vad._reset()
+                if self._overlay:
+                    self._overlay.update_monitor(0.0, 0.0)
         if "incremental_asr" in settings:
             self._incremental_enabled = settings["incremental_asr"]
         if "interim_interval" in settings:
@@ -496,6 +588,7 @@ class LiveTranslateApp:
         self._translator.set_context_turns(context_turns)
         self._input_price = model_config.get("input_price", 0)
         self._output_price = model_config.get("output_price", 0)
+        self._apply_tts_profile()
 
     def _switch_asr_engine(self, engine_type: str):
         settings = self._panel.get_settings() if self._panel else {}
@@ -543,7 +636,7 @@ class LiveTranslateApp:
             current_ready = (
                 self._asr_ready
                 and current_asr is not None
-                and current_asr.status == "ready"
+                and current_asr.status in ("ready", "busy")
             )
             if current_ready and self._asr_signature == signature:
                 return
@@ -1106,11 +1199,8 @@ class LiveTranslateApp:
                     self._total_completion_tokens,
                     cost,
                 )
-            if self._subwin and self._subwin.isVisible() and translated:
-                tl_dict = {self._target_language: translated}
-                if extra_langs:
-                    self._translate_extra_langs(text, source_lang, extra_langs, tl_dict)
-                self._subwin.update_text(text, tl_dict)
+            if translated:
+                self._publish_translated_text(msg_id, text, source_lang, translated, extra_langs)
         except RepetitionError:
             log.warning("Repetition loop detected, model may not support structured output well")
             self._transcript.finalize_no_translation(msg_id)
@@ -1130,6 +1220,43 @@ class LiveTranslateApp:
             if self._overlay:
                 self._overlay.update_translation(msg_id, f"[error: {e}]", 0)
 
+    def _publish_translated_text(self, msg_id, text, source_lang, translated, extra_langs):
+        settings = self._tts_settings
+        sync = settings["tts_enabled"] and settings["tts_sync_subtitle"]
+        if not sync:
+            self._tts.enqueue(msg_id, translated)
+
+        # Assemble all subtitle lines before queuing synced speech.
+        translations = {self._target_language: translated}
+        if extra_langs:
+            self._translate_extra_langs(text, source_lang, extra_langs, translations)
+        if not sync:
+            self._subtitle_ready.emit(text, translations, False)
+            return
+
+        published = False
+        publish_lock = threading.Lock()
+
+        def publish(immediate):
+            nonlocal published
+            with publish_lock:
+                if published:
+                    return
+                published = True
+            self._subtitle_ready.emit(text, translations, immediate)
+
+        if not self._tts.enqueue(
+            msg_id, translated,
+            on_started=lambda: publish(True),
+            on_finished=lambda _status, _detail: publish(False),
+        ):
+            publish(False)
+
+    @pyqtSlot(str, object, bool)
+    def _show_translated_subtitle(self, text, translations, immediate):
+        if self._subwin and self._subwin.isVisible():
+            self._subwin.update_text(text, translations, immediate=immediate)
+
     def _translate_extra_langs(self, text, source_lang, extra_langs, tl_dict):
         """Translate into additional languages for subtitle window (parallel)."""
         from concurrent.futures import as_completed
@@ -1140,7 +1267,7 @@ class LiveTranslateApp:
 
         futures = []
         for lang in extra_langs:
-            futures.append(self._tl_executor.submit(_do_translate, lang))
+            futures.append(self._extra_tl_executor.submit(_do_translate, lang))
 
         for future in as_completed(futures):
             try:
@@ -1166,12 +1293,18 @@ class LiveTranslateApp:
     def start(self):
         if self._running:
             return
+        if self._stopped:
+            self._tts = TTSManager()
+            self._apply_tts_profile()
+            self._extra_tl_executor = ThreadPoolExecutor(max_workers=8)
+            self._stopped = False
         n = len(self._subwin.get_target_languages()) if self._subwin else 1
         self._tl_executor = ThreadPoolExecutor(max_workers=max(8, n + 1))
         self._asr_queue = queue.Queue(maxsize=16)
+        self._audio.start()
         self._running = True
         self._paused = False
-        self._audio.start()
+        self._sync_tts_capture()
         self._capture_thread = threading.Thread(
             target=self._capture_loop, daemon=True
         )
@@ -1194,13 +1327,21 @@ class LiveTranslateApp:
         log.info("Pipeline started (capture + ASR threads)")
 
     def stop(self):
+        if self._stopped:
+            return
+        self._stopped = True
         self._running = False
+        self._sync_tts_capture()
+        self._tts.stop()
         self._audio.stop()
         if self._capture_thread:
             self._capture_thread.join(timeout=3)
             self._capture_thread = None
-        self._asr_queue.put(None)
         if self._asr_thread:
+            try:
+                self._asr_queue.put_nowait(None)
+            except queue.Full:
+                pass  # A full queue already wakes the worker.
             self._asr_thread.join(timeout=10)
             if self._asr_thread.is_alive():
                 log.warning("ASR thread still running after timeout, proceeding with cleanup")
@@ -1220,6 +1361,7 @@ class LiveTranslateApp:
         self._last_interim_check_time = 0.0
         self._interim_committed_tail = ""
         self._tl_executor.shutdown(wait=True)
+        self._extra_tl_executor.shutdown(wait=True)
         self._transcript.close()
         if self._mem_periodic_timer is not None:
             try:
@@ -1239,6 +1381,7 @@ class LiveTranslateApp:
 
     def pause(self):
         self._paused = True
+        self._sync_tts_capture()
         self._interim_active = False
         self._interim_pending = ""
         self._last_interim_samples = 0
@@ -1250,6 +1393,7 @@ class LiveTranslateApp:
 
     def resume(self):
         self._paused = False
+        self._sync_tts_capture()
         log.info("Pipeline resumed")
 
     def _process_segment(self, speech_segment):
@@ -1277,11 +1421,14 @@ class LiveTranslateApp:
             )
             return
 
-        # Skip suspiciously short text from long segments (likely noise)
-        alnum_chars = sum(1 for c in original_text if c.isalnum())
-        if seg_len >= 2.0 and alnum_chars <= 3:
+        # 只丢弃「Whisper 幻听词」：整段输出恰好等于下列词之一，才判为噪声。
+        # 旧规则（seg_len>=2.0 且 alnum<=3）会把真台词碎片一并吞掉——全库 653 次
+        # 跳过里绝大多数是「ん…」「ちゅっ…」「だから…」「ふむ」这类真实台词
+        # （台本 L15「で、す、が……」、L25「ふむ、ふむ♥」都被误杀），
+        # 而这正是用户反馈「紧接的一段识别不到」的直接原因。
+        if original_text.strip("…。！？、,.!? \u3000") in _NOISE_HALLUCINATIONS:
             log.debug(
-                f"Noise filter: {seg_len:.1f}s segment produced only '{original_text}', skipping"
+                f"Noise filter (hallucination): {seg_len:.1f}s segment produced only '{original_text}', skipping"
             )
             return
 
@@ -1612,10 +1759,9 @@ class LiveTranslateApp:
         if not original_text or not any(c.isalnum() for c in original_text):
             return
 
-        # Apply noise filter like _process_segment
-        alnum_chars = sum(1 for c in original_text if c.isalnum())
-        if seg_len >= 2.0 and alnum_chars <= 3:
-            log.debug(f"Noise filter: {seg_len:.1f}s segment produced only '{original_text}', skipping")
+        # Apply noise filter like _process_segment（只丢幻听词，见那里的说明）
+        if original_text.strip("…。！？、,.!? \u3000") in _NOISE_HALLUCINATIONS:
+            log.debug(f"Noise filter (hallucination): {seg_len:.1f}s segment produced only '{original_text}', skipping")
             return
 
         self._process_segment_text(original_text, result["language"], asr_ms)
@@ -1632,6 +1778,17 @@ class LiveTranslateApp:
             item = self._audio.get_audio(timeout=1.0)
             if item is None:
                 if self._vad._is_speaking and not self._paused:
+                    if self._vad.mode == "whisper-onnx":
+                        # The ONNX backend only decides anything once it holds a
+                        # full batch, so the per-chunk silence loop below can never
+                        # reach the flush point (it would need batch_chunks
+                        # iterations plus a finished background inference).
+                        # Nothing is playing any more, so close the segment now.
+                        with self._vad_lock:
+                            seg = self._vad.flush()
+                        if seg is not None and self._asr_ready:
+                            self._enqueue_asr("vad_flush", seg)
+                        continue
                     n = self._vad._get_effective_silence_limit() + 1
                     for _ in range(n):
                         with self._vad_lock:
@@ -1826,6 +1983,7 @@ def main():
                 else saved.get("whisper_model_size", config["asr"]["model_size"])
             ),
             saved.get("hub", "ms"),
+            vad_mode=saved.get("vad_mode", "silero"),
         )
         if missing:
             log.info(f"Missing models: {[m['name'] for m in missing]}")
@@ -1865,10 +2023,11 @@ def main():
     subwin = SubtitleWindow(subwin_cfg)
     subwin_was_enabled = (subwin_cfg or {}).get("enabled", False)
 
-    live_trans = LiveTranslateApp(config)
+    live_trans = LiveTranslateApp(config, saved)
     live_trans.set_overlay(overlay)
     live_trans.set_subtitle_window(subwin)
     live_trans.set_panel(panel)
+    panel.set_tab_status_provider(lambda: live_trans._audio.get_tab_status())
 
     def _deferred_init():
         panel._apply_settings()
@@ -1927,6 +2086,9 @@ def main():
 
     pause_action.triggered.connect(on_toggle_pause)
     menu.addAction(pause_action)
+    tts_action = QAction(t("tts_toggle"), checkable=True)
+    live_trans.set_tts_action(tts_action)
+    menu.addAction(tts_action)
     menu.addSeparator()
 
     # --- Show/hide overlay ---
@@ -2286,9 +2448,9 @@ def main():
     quit_action = QAction(t("quit"))
 
     def on_quit():
-        live_trans.stop()
         app.quit()
 
+    app.aboutToQuit.connect(live_trans.stop)
     quit_action.triggered.connect(on_quit)
     menu.addAction(quit_action)
 

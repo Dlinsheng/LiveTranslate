@@ -495,7 +495,7 @@ class SubtitleWindow(QWidget):
     height auto-fits to text content.
     """
 
-    update_text_signal = pyqtSignal(str, str)  # original, translations_json
+    update_text_signal = pyqtSignal(str, str, bool)  # original, translations_json, immediate
     position_changed = pyqtSignal()
     window_closed = pyqtSignal()
 
@@ -819,21 +819,26 @@ class SubtitleWindow(QWidget):
         super().paintEvent(event)
 
     # --- Text updates ---
-    def update_text(self, original: str, translations: dict | str):
+    def update_text(self, original: str, translations: dict | str, *, immediate: bool = False):
         """Thread-safe text update.
 
         translations: dict mapping lang code to translated text,
                       or a plain string (backward compat, treated as primary target).
+        immediate: bypass the minimum display time when synced audio starts.
         """
         if isinstance(translations, str):
             # Backward compat: wrap in dict with empty key
             translations = {"": translations}
-        self.update_text_signal.emit(original, json.dumps(translations, ensure_ascii=False))
+        self.update_text_signal.emit(original, json.dumps(translations, ensure_ascii=False), immediate)
 
-    @pyqtSlot(str, str)
-    def _on_update_text(self, original: str, translations_json: str):
+    @pyqtSlot(str, str, bool)
+    def _on_update_text(self, original: str, translations_json: str, immediate: bool):
         translations = json.loads(translations_json)
         self._cancel_pending_segments()
+
+        if immediate:
+            self._insert_sentence(original, translations)
+            return
 
         # Respect minimum display time: delay if previous sentence was inserted recently
         now_ms = time.monotonic() * 1000

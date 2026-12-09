@@ -1,86 +1,88 @@
-# LiveTranslate
+# LiveTranslate（增强分支）
 
 [English](README.md) | **中文**
 
-Windows 实时音频翻译工具。捕获系统音频（WASAPI loopback）和可选的麦克风输入，语音识别后调用 LLM API 翻译，结果显示在透明悬浮字幕窗口上。
+基于 [TheDeathDragon/LiveTranslate](https://github.com/TheDeathDragon/LiveTranslate) 持续维护与深度增强的 **Windows 实时音频翻译 & 实时语音同传工具**。支持捕获**指定 Edge 浏览器标签页音频**或系统音频（WASAPI Loopback）与麦克风输入，经低延迟 VAD + 多引擎 ASR 识别后调用 LLM 流式翻译，并同步以**透明悬浮字幕 + 实时 TTS 语音配音**呈现。
 
-适用于看外语视频、直播、语音对话等场景——无需修改播放器，全局音频捕获即开即用。
+适用于观看外语直播、YouTube/Twitch 视频、番剧、在线会议与语音对话——无需改造播放器，开箱即用。
 
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue)
-![Windows](https://img.shields.io/badge/Platform-Windows-0078d4)
+![Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078d4)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
-## 截图
+## 本分支核心新增与增强
 
-![LiveTranslate](screenshot/zh.png)
+相较于上游原版，本分支重点补充并打磨了以下能力：
 
-## 安装视频
+- **实时 TTS 语音输出（插件式多引擎 + 音色/模型热切换）**
+  - 内置 **DeepSeek TTS**（`POST /v1/tools/tts` 流式 24kHz PCM，内置 `Stella（女声）` / `Tide（男声）`，支持一键复用同源 DeepSeek 翻译密钥）；
+  - 内置 **Fish Audio**（支持 `s3-pro` / `s3-pro-free` / `s2.1-pro` / `s2-pro` / `drama-3` / `s1` 模型热切换、**一键自动拉取账号下全部已训练音色并显示中文名**、以及结合前文语境与标点的情感/语气标签控制）；
+  - 内置 **OpenAI 兼容语音**（`/audio/speech`，适配 OpenAI / 硅基流动 / GPT-SoVITS / Fish-Speech / Kokoro / IndexTTS 等云端或本地服务）与 **通用本地 HTTP TTS**；
+  - 播放控制完善：支持指定输出设备、音量（0%–200%）、语速（0.7×–1.6×）、防积压队列策略（丢弃旧句追进度 / 新句打断旧句 / 顺序完整播报）、**音画同步模式**（等待首包音频就绪再刷新独立字幕窗）以及系统回环模式下的**防回声自录保护**。
+- **Edge 浏览器单标签页音频捕获 + TTS 自动静音原声**
+  - 附带轻量本地 Manifest V3 扩展（`edge_tab_extension/`，基于 `AudioWorklet` 无断音采集，仅通过 `127.0.0.1` 本机通信、无任何外网请求）；
+  - 只捕获指定网页标签页的音频，彻底隔离系统通知音、聊天软件和其他标签页的干扰；
+  - **同传静音联动**：开启 TTS 朗读后，自动将正在捕获的标签页对你静音，同时采集通道保持 100% 原音量送入 VAD/ASR/翻译，耳机里只听实时配音；暂停、关闭 TTS 或退出程序自动恢复原声。详见 [README_EDGE_TAB.md](README_EDGE_TAB.md)。
+- **新 VAD 与新 ASR 引擎 + 轻声/低语专项优化**
+  - 新增 **Whisper-VAD（ONNX）** 后台批推理 VAD 后端，并强化 Silero VAD 的能量辅助门限与轻量 AGC 自动增益，显著改善轻声、低语和远场人声的漏识别问题；
+  - 新增 **Kotoba-Whisper v2.2**（日语长语音微调版）ASR 引擎，与 `faster-whisper`、`FunASR（SenseVoice / FunASR Nano）`、`Anime-Whisper`、`Remote Whisper` 并列自由切换；
+  - 优化增量 ASR 节奏、修复修改非 ASR 设置时误重启正在运行的 ASR 进程的问题。
+- **翻译提速与全新视觉图标**
+  - 翻译层增加重复句 0ms 缓存、流式渲染节流与更细致的思考模式控制；
+  - 配备全新高清透明多尺寸应用图标，桌面快捷方式、窗口标题栏与右下角系统托盘图标统一同步。
 
-[![安装演示](https://img.shields.io/badge/Bilibili-安装演示-00A1D6?logo=bilibili)](https://www.bilibili.com/video/BV1K2Awz6Euw) 适用于看外语视频、直播、ASMR等场景，也可以语音输入实时并行翻译多种语音
+## 完整功能特性
 
-## 功能特性
-
-- **实时翻译管线**：系统音频 → VAD → ASR → LLM 翻译 → 字幕显示
-- **多 ASR 引擎**：faster-whisper、SenseVoice、FunASR Nano、Anime-Whisper
-- **远程 ASR**：通过 HTTP 把语音识别放到 GPU 机器上跑 —— 见 [REMOTE_ASR.md](REMOTE_ASR.md)
-- **兼容任意 OpenAI 格式 API**：DeepSeek、Grok、Qwen、GPT、Ollama、vLLM 等
-- **流式翻译显示**：翻译结果逐字实时显示
-- **模型独立配置**：流式传输、结构化输出(JSON)、上下文历史、禁用思考
-- **麦克风混音**：可选将麦克风输入混合到系统音频一起识别
-- **低延迟 VAD**：32ms 音频块 + Silero VAD，自适应静音检测
-- **透明悬浮窗**：始终置顶、鼠标穿透、可拖拽，14 种配色主题
-- **CUDA 加速**：ASR 模型 GPU 推理
-- **模型自动管理**：首次启动向导，支持 ModelScope / HuggingFace 双源
-- **内置基准测试**：对比翻译模型速度和质量
-
-## 更新日志
-
-查看 [中文更新日志](i18n/CHANGELOG_zh.md) | [English Changelog](i18n/CHANGELOG_en.md)
+- **全链路实时同传**：系统音频 / Edge 单标签页音频 → VAD → ASR → LLM 流式翻译 → 悬浮字幕 + 实时 TTS 语音
+- **5 大 ASR 引擎**：`faster-whisper`、`FunASR（SenseVoice / FunASR Nano）`、`Anime-Whisper`、`Kotoba-Whisper v2.2`、`Remote Whisper`（远程 GPU 识别见 [REMOTE_ASR.md](REMOTE_ASR.md)）
+- **双 VAD 引擎**：Silero VAD（32ms 低延迟 + 能量兜底）与 Whisper-VAD（ONNX 后台批推理）
+- **任意 OpenAI 兼容翻译 API**：DeepSeek、Qwen、Grok、GPT、Ollama、LM Studio、vLLM 等，支持流式输出、JSON 结构化输出、上下文记忆、思考开关与内置基准测试
+- **多引擎实时 TTS**：DeepSeek TTS、Fish Audio（含自动拉取账号音色与模型热切换）、OpenAI 兼容接口、本地 HTTP TTS
+- **透明悬浮窗 & 独立字幕窗**：始终置顶、鼠标穿透、自由拖拽、14 套配色主题、悬浮栏一键切换 TTS
 
 ## 系统要求
 
-- **操作系统**：Windows 10/11
-- **Python**：3.10–3.12（绿色版免装）
-- **GPU**（推荐）：NVIDIA 显卡 + CUDA 12.6（RTX 50 系列等 Blackwell 架构需要 CUDA 12.8）
-- **网络**：需要访问翻译 API
+- **操作系统**：Windows 10 / 11（64 位）
+- **Python**：3.10–3.12（下载 Releases 绿色便携版则无需预装 Python）
+- **显卡**（推荐）：NVIDIA 显卡 + CUDA 12.6（RTX 50 系列等 Blackwell 架构自动使用 CUDA 12.8；无独显亦可 CPU 运行）
+- **网络**：需访问所选翻译 API 与云端 TTS API（本地模型/本地 TTS 可离线使用）
+
+---
 
 ## 快速开始
 
-### 绿色版（免装 Python，推荐新手）
+### 方式一：下载绿色便携版（推荐，免装 Python）
 
-从 [Releases](https://github.com/TheDeathDragon/LiveTranslate/releases) 下载 `LiveTranslate-portable-*.zip`，解压后双击 **`start.bat`** 即可。首次运行会自动下载便携版 Python 3.12 并按显卡安装依赖，无需预装任何 Python。
+1. 前往本仓库 [Releases 页面](https://github.com/Dlinsheng/LiveTranslate/releases) 下载最新的 **`LiveTranslate-portable-*.zip`**。
+2. 解压到任意不含特殊符号的目录（建议放非系统盘，例如 `D:\LiveTranslate`）。
+3. 双击 **`start.bat`** 启动：
+   - 首次运行会自动通过内置 `uv` 下载便携版 Python 3.12 并按显卡型号安装对应版本 PyTorch 与全部依赖（全部保存在当前目录内，不污染系统盘）；
+   - 安装完成后自动打开主界面，后续每次双击 `start.bat` 即可秒开。
 
-### 从源码安装
+### 方式二：从源码运行
 
 ```bash
-git clone https://github.com/TheDeathDragon/LiveTranslate.git
+git clone https://github.com/Dlinsheng/LiveTranslate.git
 cd LiveTranslate
 ```
 
-双击 **`install.bat`** 一键安装——脚本会自动：
-1. 检测 Python 3.10–3.12（未安装则通过 winget 自动安装）
-2. 创建虚拟环境
-3. 检测 NVIDIA 显卡，选择 CUDA / CPU 版 PyTorch
-4. 安装全部依赖
-
-安装完成后双击 **`start.bat`** 启动。
-
-更新时双击 **`update.bat`**——自动拉取最新代码并更新依赖（未安装 Git 会通过 winget 自动安装）。
+双击 **`install.bat`** 一键创建 `.venv` 虚拟环境并安装依赖，完成后双击 **`start.bat`** 启动。
 
 <details>
-<summary>手动安装</summary>
+<summary>手动命令行安装</summary>
 
 ```bash
 python -m venv .venv
 .venv\Scripts\activate
 
-# PyTorch（三选一）
-pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu126  # CUDA
-pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu128  # CUDA（RTX 50 系列）
+# 安装 PyTorch（按显卡三选一）
+pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu126  # NVIDIA CUDA 12.6
+pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu128  # RTX 50 系列 CUDA 12.8
 pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu    # 仅 CPU
 
-# 依赖
+# 安装其余依赖
 pip install -r requirements.txt
+pip install "yasbd-lib>=0.15,<1.0"
 
 # 启动
 .venv\Scripts\python.exe main.py
@@ -88,65 +90,101 @@ pip install -r requirements.txt
 
 </details>
 
-## 首次使用
+---
 
-1. 弹出设置向导——选择下载源（ModelScope 适合国内，HuggingFace 适合海外）和缓存路径
-2. 自动下载 Silero VAD + SenseVoice 模型（约 1GB）
-3. 下载完成后进入主界面
+## 使用指南
 
-## 配置翻译 API
+### 1. 首次启动与翻译 API 配置
 
-设置 → 翻译标签页：
+1. 首次打开会弹出设置向导：选择模型下载源（国内推荐 **ModelScope**，海外可选 **HuggingFace**），自动下载基础 VAD / ASR 模型。
+2. 打开 **设置 → 翻译** 标签页，点击「添加」填入任意 OpenAI 兼容 API（如 DeepSeek、Qwen、本地 LM Studio / Ollama）：
 
 | 参数 | 示例 |
-|------|------|
-| API Base | `https://api.deepseek.com/v1` |
-| API Key | 你的密钥 |
-| Model | `deepseek-chat` |
-| 代理 | `none` / `system` / 自定义地址 |
+| :--- | :--- |
+| API 地址 | `https://api.deepseek.com/v1` |
+| API 密钥 | 你自己的密钥 |
+| 模型名 | `deepseek-chat` |
+| 代理 | `无代理` / `系统代理` / 自定义代理地址 |
 
-## 架构
+### 2. 配置 Edge 标签页音频捕获（推荐搭配 TTS 使用）
 
-```
-Audio (WASAPI 32ms) → VAD (Silero) → ASR → LLM Translation → Overlay
-         ↑ 可选麦克风混音
+仅捕获指定网页标签页声音，避免系统提示音和其他软件干扰（详细原理与排错见 [README_EDGE_TAB.md](README_EDGE_TAB.md)）：
+
+1. 打开 Edge 浏览器，地址栏访问 `edge://extensions`，开启左下角 **「开发人员模式」**。
+2. 点击 **「加载解压缩的扩展」**，选择本软件目录下的 **`edge_tab_extension`** 文件夹。
+3. 在 LiveTranslate **设置 → VAD / ASR** 页中，将「音频来源」切换为 **「Edge 标签页音频（仅所选标签页）」**。
+4. 打开外语视频/直播标签页，点击 Edge 工具栏上的 **LiveTranslate Edge Tab Audio** 图标，选中目标标签页并点击 **「开始捕获」** 即可。
+
+### 3. 开启实时 TTS 语音朗读（中文同声传译）
+
+打开 **设置 → 语音朗读** 标签页：
+
+1. **选择或添加 TTS 引擎**（双击列表切换当前启用引擎）：
+   - **DeepSeek 语音**：默认已内置，填写 DeepSeek API Key（或勾选「复用同源翻译服务的 API 密钥」），可选 `Stella（女声）` / `Tide（男声）`。
+   - **Fish Audio 语音**：点击「添加」→ 服务提供方选 **Fish Audio 语音** → 填入你的 Fish Audio API Key → 点击 **「拉取账号音色」** 即可自动识别并列出账号下全部音色；主面板可直接热切换 **音色** 与 **Fish Audio 模型**（`s3-pro` / `drama-3` / `s2.1-pro` 等），编辑页可调整「情感与语气」（默认自动结合上下文）。
+   - **OpenAI 兼容 / 本地 HTTP 语音**：填写接口地址（如本地 GPT-SoVITS / Fish-Speech / Kokoro 服务地址）、模型名与音色 ID 即可接入。
+2. 点击 **「试听语音」** 确认发声正常。
+3. 勾选 **「实时朗读开启时将正在采集的 Edge 标签页静音」**，然后点击悬浮窗顶栏的 **`TTS`** 按钮（或托盘菜单中的 `TTS`）即可一键进入「原声静音 + 实时中文配音 + 字幕同步」模式。
+
+> 提示：若使用「系统音频」模式开启 TTS，建议保持勾选 **「朗读时暂时屏蔽系统声音采集，防止回录」**，或将 TTS 播放设备设为独立耳机/虚拟声卡，避免回声循环。
+
+### 4. ASR 与 VAD 引擎选择建议
+
+- **多语种通用 / 追求速度**：`FunASR (SenseVoice)` + `Silero VAD`
+- **日语番剧 / 直播 / 轻声场景**：`Anime-Whisper` 或 `Kotoba-Whisper v2.2` + `Whisper-VAD (ONNX)`
+- **欧美英语 / 混合长句**：`Whisper (faster-whisper)` + `Silero VAD`
+
+---
+
+## 项目架构
+
+```text
+系统音频 (WASAPI 32ms) / Edge 标签页音频 (AudioWorklet → WS 127.0.0.1:8799)
+    ↓ (+ 可选麦克风混音)
+VAD (Silero / Whisper-VAD ONNX)
+    ↓
+ASR (faster-whisper / FunASR / Anime-Whisper / Kotoba-Whisper / Remote)
+    ↓
+LLM 流式翻译 (OpenAI 兼容 API + 重复句缓存)
+    ├──→ 悬浮聊天窗 / 独立透明字幕窗
+    └──→ 实时 TTS 引擎 (DeepSeek / Fish Audio / OpenAI 兼容 / 本地 HTTP) → WASAPI 输出
+         └──(开启时)→ 反向 WebSocket 指令自动静音 Edge 标签页原声
 ```
 
-```
-main.py                 主入口，管线编排
-├── audio_capture.py    WASAPI loopback + 麦克风混音
-├── vad_processor.py    Silero VAD
-├── asr_engine.py       faster-whisper 后端
-├── asr_funasr.py       统一 FunASR 模型选择后端
-├── asr_sensevoice.py   SenseVoice 后端
-├── asr_funasr_nano.py  FunASR Nano 后端
-├── asr_anime_whisper.py Anime-Whisper 后端 (日语动画/Galgame)
-├── asr_remote.py        远程 Whisper 客户端 (→ asr_server.py, 见 REMOTE_ASR.md)
-├── translator.py       OpenAI 兼容翻译客户端 (流式/JSON/上下文)
-├── model_manager.py    模型下载与缓存管理
-├── subtitle_overlay.py PyQt6 透明悬浮窗
-├── control_panel.py    设置面板 UI (7 个标签页)
-├── dialogs.py          设置向导、下载、模型配置对话框
-└── benchmark.py        翻译基准测试
+```text
+LiveTranslate/
+├── main.py                  主入口、全链路管线编排、托盘与快捷联动
+├── audio_capture.py         WASAPI 回环 + 麦克风混音 + AGC + 防回声门控
+├── edge_tab_capture.py      本机双向 RFC6455 WebSocket 服务端（收 PCM / 发静音指令）
+├── edge_tab_extension/      Edge Manifest V3 单标签页捕获扩展（AudioWorklet）
+├── vad_processor.py         Silero VAD 与能量辅助门限
+├── vad_whisper_onnx.py      Whisper-VAD (ONNX) 后台批推理后端
+├── asr_worker.py            独立 ASR 子进程调度
+├── asr_engine.py            faster-whisper 后端
+├── asr_funasr.py            FunASR（SenseVoice / FunASR Nano）后端
+├── asr_anime_whisper.py     Anime-Whisper 日语后端
+├── asr_kotoba_whisper.py    Kotoba-Whisper v2.2 日语后端
+├── asr_remote.py            远程 Whisper 客户端（配合 asr_server.py）
+├── translator.py            OpenAI 兼容流式翻译器
+├── tts_engine.py            插件式 TTS 引擎（DeepSeek / Fish Audio / OpenAI 兼容 / 本地 HTTP）与 WASAPI 播放管理
+├── control_panel.py         设置与监控面板（含语音朗读配置页）
+├── dialogs.py               首次向导、模型下载、翻译与 TTS 配置弹窗
+├── subtitle_overlay.py      透明悬浮聊天窗（含 TTS 快捷开关）
+├── subtitle_window.py       独立双语字幕窗（支持与语音同步刷新）
+├── model_manager.py         模型下载源与缓存管理
+├── config.yaml              默认配置模板（不含任何个人密钥）
+└── tests/                   自动化单元测试套件（含 test_tts.py）
 ```
 
 ## 致谢
 
-- [faster-whisper](https://github.com/SYSTRAN/faster-whisper) — 基于 CTranslate2 的 Whisper 推理
-- [FunASR](https://github.com/modelscope/FunASR) — SenseVoice / Fun-ASR-Nano
-- [Anime-Whisper](https://huggingface.co/litagin/anime-whisper) — 日语动画/Galgame 专用 ASR
-- [Silero VAD](https://github.com/snakers4/silero-vad) — 语音活动检测
+- [TheDeathDragon/LiveTranslate](https://github.com/TheDeathDragon/LiveTranslate) — 原始项目基础架构
+- [faster-whisper](https://github.com/SYSTRAN/faster-whisper) — CTranslate2 Whisper 推理
+- [FunASR](https://github.com/modelscope/FunASR) — SenseVoice / FunASR Nano
+- [Anime-Whisper](https://huggingface.co/litagin/anime-whisper) & [Kotoba-Whisper](https://huggingface.co/kotoba-tech/kotoba-whisper-v2.2) — 日语专项语音识别
+- [Silero VAD](https://github.com/snakers4/silero-vad) — 轻量语音活动检测
+- [DeepSeek TTS](https://api-docs.deepseek.com/) & [Fish Audio](https://docs.fish.audio/) — 云端流式语音合成能力支持
 
-## Star History
-
-<a href="https://www.star-history.com/?repos=TheDeathDragon%2FLiveTranslate&type=date&legend=top-left">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/image?repos=TheDeathDragon/LiveTranslate&type=date&theme=dark&legend=top-left" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/image?repos=TheDeathDragon/LiveTranslate&type=date&legend=top-left" />
-   <img alt="Star History Chart" src="https://api.star-history.com/image?repos=TheDeathDragon/LiveTranslate&type=date&legend=top-left" />
- </picture>
-</a>
-
-## 许可证
+## 开源协议
 
 [MIT License](LICENSE)

@@ -78,6 +78,11 @@ def _load_engine(config: dict):
 
         worker_device = parsed_device if parsed_device == "cpu" else f"cuda:{device_index}"
         engine = AnimeWhisperEngine(device=worker_device, hub=hub)
+    elif engine_type == "kotoba-whisper":
+        from asr_kotoba_whisper import KotobaWhisperEngine
+
+        worker_device = parsed_device if parsed_device == "cpu" else f"cuda:{device_index}"
+        engine = KotobaWhisperEngine(device=worker_device, hub=hub)
     else:
         from asr_engine import ASREngine
 

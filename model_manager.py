@@ -70,7 +70,13 @@ ASR_MODEL_IDS = {
     "funasr-nano": "FunAudioLLM/Fun-ASR-Nano-2512",
     "funasr-mlt-nano": "FunAudioLLM/Fun-ASR-MLT-Nano-2512",
     "anime-whisper": "litagin/anime-whisper",
+    "kotoba-whisper": "kotoba-tech/kotoba-whisper-v2.2",
 }
+
+# Engines that load plain HuggingFace safetensors through a transformers
+# pipeline (no CTranslate2 / FunASR path). They share one cache check and one
+# download flow, and they are HF-only — ModelScope does not host them.
+HF_TRANSFORMERS_ENGINES = ("anime-whisper", "kotoba-whisper")
 
 FUNASR_MODEL_PROFILES = {
     "sensevoice-small": {
@@ -141,6 +147,7 @@ ASR_DISPLAY_NAMES = {
     "funasr-mlt-nano": "Fun-ASR-MLT-Nano",
     "whisper": "Whisper",
     "anime-whisper": "Anime-Whisper",
+    "kotoba-whisper": "Kotoba-Whisper v2.2",
     "remote-whisper": "Remote-Whisper",
 }
 
@@ -155,6 +162,7 @@ _MODEL_SIZE_BYTES = {
     "whisper-medium": 1_530_000_000,
     "whisper-large-v3": 3_100_000_000,
     "anime-whisper": 3_100_000_000,
+    "kotoba-whisper": 3_200_000_000,
 }
 
 _WHISPER_SIZES = ["tiny", "base", "small", "medium", "large-v3"]
@@ -164,6 +172,7 @@ _CACHE_MODELS = [
     ("Fun-ASR-Nano", "funasr", "funasr-nano-2512"),
     ("Fun-ASR-MLT-Nano", "funasr", "funasr-mlt-nano-2512"),
     ("Anime-Whisper", "anime-whisper"),
+    ("Kotoba-Whisper v2.2", "kotoba-whisper"),
 ]
 
 
@@ -420,7 +429,7 @@ def is_asr_cached(engine_type, model_size="medium", hub="ms") -> bool:
             if not model_dir or not qwen_weights_present(model_dir):
                 return False
         return True
-    if engine_type == "anime-whisper":
+    if engine_type in HF_TRANSFORMERS_ENGINES:
         # HF-only (not published to ModelScope). Check that snapshots dir actually
         # contains weight files; an .incomplete blob means a prior run aborted mid-download.
         model_id = ASR_MODEL_IDS[engine_type]
@@ -453,9 +462,18 @@ def is_asr_cached(engine_type, model_size="medium", hub="ms") -> bool:
     return True
 
 
-def get_missing_models(engine, model_size, hub) -> list:
+def get_missing_models(engine, model_size, hub, vad_mode=None) -> list:
     missing = []
-    if not is_silero_cached():
+    if vad_mode == "whisper-onnx":
+        if not is_whisper_vad_cached():
+            missing.append(
+                {
+                    "name": WHISPER_VAD_DISPLAY,
+                    "type": "whisper-vad",
+                    "estimated_bytes": WHISPER_VAD_ESTIMATED_BYTES,
+                }
+            )
+    elif not is_silero_cached():
         missing.append(
             {
                 "name": "Silero VAD",
@@ -587,6 +605,55 @@ def _load_silero_relaxed_ssl():
         ssl._create_default_https_context = original
 
 
+WHISPER_VAD_REPO = "TransWithAI/Whisper-Vad-EncDec-ASMR-onnx"
+WHISPER_VAD_DISPLAY = "Whisper-VAD (ONNX, ASMR)"
+WHISPER_VAD_ESTIMATED_BYTES = 120_000_000
+
+
+def whisper_vad_snapshot_dir() -> Path | None:
+    """Return the cached snapshot dir holding the ONNX VAD model, if complete.
+
+    Only a snapshot with a substantial model.onnx counts: an aborted download
+    leaves a truncated file behind, and loading that would fail at runtime.
+    """
+    org, name = WHISPER_VAD_REPO.split("/")
+    snap_root = (
+        MODELS_DIR / "huggingface" / "hub" / f"models--{org}--{name}" / "snapshots"
+    )
+    if not snap_root.is_dir():
+        return None
+    for snap in sorted(snap_root.iterdir()):
+        if not snap.is_dir():
+            continue
+        model_file = snap / "model.onnx"
+        try:
+            if model_file.is_file() and model_file.stat().st_size > 10_000_000:
+                return snap
+        except OSError:
+            continue
+    return None
+
+
+def is_whisper_vad_cached() -> bool:
+    return whisper_vad_snapshot_dir() is not None
+
+
+def get_whisper_vad_model_path() -> str | None:
+    """Absolute path of the ONNX VAD model file, or None when not cached."""
+    snap = whisper_vad_snapshot_dir()
+    return str(snap / "model.onnx") if snap else None
+
+
+def download_whisper_vad(proxy: str = "system"):
+    from huggingface_hub import snapshot_download
+
+    hf_cache = os.path.join(str(MODELS_DIR.resolve()), "huggingface", "hub")
+    with _proxy_env(proxy):
+        log.info(f"Downloading {WHISPER_VAD_REPO} from HuggingFace...")
+        snapshot_download(repo_id=WHISPER_VAD_REPO, cache_dir=hf_cache)
+    log.info("Whisper VAD (ONNX) downloaded")
+
+
 def qwen_weights_present(model_dir) -> bool:
     """Whether a nano model's embedded Qwen3-0.6B weights are in place.
 
@@ -651,7 +718,7 @@ def download_asr(engine, model_size="medium", hub="ms", proxy="system"):
             neutralize_funasr_requirements(funasr_dir)
             if funasr_dir and funasr_profile(model_key)["family"] == "funasr-nano":
                 ensure_qwen_weights(funasr_dir, hub=hub)
-        elif engine == "anime-whisper":
+        elif engine in HF_TRANSFORMERS_ENGINES:
             # HF-only, ignore hub setting
             from huggingface_hub import snapshot_download
 
@@ -745,5 +812,11 @@ def get_cache_entries():
             if d.is_dir():
                 entries.append(("Silero VAD", d))
                 break
+
+    vad_snap = whisper_vad_snapshot_dir()
+    if vad_snap is not None:
+        entries.append(
+            (WHISPER_VAD_DISPLAY, vad_snap.parent.parent)
+        )
 
     return entries

@@ -1,11 +1,17 @@
 import json
 import logging
 import time
+from collections import OrderedDict
 
 import httpx
 from openai import OpenAI
 
 log = logging.getLogger("LiveTranslate.TL")
+
+# 流式 UI 更新最小间隔（秒）：避免每个 token 都刷新界面/触发信号
+_STREAM_YIELD_INTERVAL = 0.03
+# 最近翻译结果缓存条数：ASMR/直播中重复语句很常见，命中缓存直接 0ms 返回
+_RECENT_CACHE_SIZE = 64
 
 LANGUAGE_DISPLAY = {
     "en": "English",
@@ -200,6 +206,7 @@ class Translator:
         thinking_style=None,
     ):
         self._client = make_openai_client(api_base, api_key, proxy, timeout=timeout)
+        self._api_base = api_base or ""
         self._no_system_role = no_system_role
         if thinking_style is None:
             # Legacy configs only carry the no_think bool
@@ -233,11 +240,18 @@ class Translator:
         self._history = []  # list of (source_text, translated_text)
         self._last_prompt_tokens = 0
         self._last_completion_tokens = 0
+        self._last_ttft_ms = 0.0
+        self._recent_cache = OrderedDict()  # (source_lang, text) -> translation
 
     @property
     def last_usage(self):
         """(prompt_tokens, completion_tokens) from last translate call."""
         return self._last_prompt_tokens, self._last_completion_tokens
+
+    @property
+    def last_ttft_ms(self):
+        """首 token 延迟（毫秒），用于性能对比。"""
+        return self._last_ttft_ms
 
     def set_target_language(self, target_language: str):
         self._target_language = target_language
@@ -268,6 +282,7 @@ class Translator:
         """Create a new Translator with a different target language, sharing the same client."""
         t = Translator.__new__(Translator)
         t._client = self._client
+        t._api_base = self._api_base
         t._no_system_role = self._no_system_role
         t._thinking_style = self._thinking_style
         t._json_response = self._json_response
@@ -284,7 +299,19 @@ class Translator:
         t._history = []
         t._last_prompt_tokens = 0
         t._last_completion_tokens = 0
+        t._last_ttft_ms = 0.0
+        t._recent_cache = OrderedDict()
         return t
+
+    def _cache_get(self, source_lang: str, text: str):
+        return self._recent_cache.get((source_lang, text.strip()))
+
+    def _cache_put(self, source_lang: str, text: str, result: str):
+        if not result:
+            return
+        self._recent_cache[(source_lang, text.strip())] = result
+        while len(self._recent_cache) > _RECENT_CACHE_SIZE:
+            self._recent_cache.popitem(last=False)
 
     def _build_system_prompt(self, source_lang):
         src = LANGUAGE_DISPLAY.get(source_lang, source_lang)
@@ -360,6 +387,13 @@ class Translator:
         return kwargs
 
     def translate(self, text: str, source_language: str = "en"):
+        cached = self._cache_get(source_language, text)
+        if cached is not None:
+            self._last_prompt_tokens = 0
+            self._last_completion_tokens = 0
+            self._last_ttft_ms = 0.0
+            log.debug("Translation cache hit")
+            return cached
         system_prompt = self._build_system_prompt(source_language)
         if self._streaming:
             result = self._translate_streaming(system_prompt, text)
@@ -368,20 +402,34 @@ class Translator:
         if self._check_repetition(result):
             raise RepetitionError(result)
         self._append_history(text, result)
+        self._cache_put(source_language, text, result)
         return result
 
     def translate_iter(self, text: str, source_language: str = "en"):
         """Generator that yields accumulated partial text, then final result.
 
         Non-streaming or json_response mode: yields once with the final result.
-        Streaming mode: yields partial accumulated text as chunks arrive.
+        Streaming mode: yields partial accumulated text as chunks arrive
+        (throttled to ~30ms so the UI is not repainted per token).
         The final yielded value is always the complete translation.
         Caller should use the last yielded value as the final result.
         """
+        cached = self._cache_get(source_language, text)
+        if cached is not None:
+            self._last_prompt_tokens = 0
+            self._last_completion_tokens = 0
+            self._last_ttft_ms = 0.0
+            log.debug("Translation cache hit")
+            yield cached
+            return
+
+        self._last_ttft_ms = 0.0
+        t_start = time.perf_counter()
         system_prompt = self._build_system_prompt(source_language)
         if not self._streaming:
             result = self._translate_sync(system_prompt, text)
             self._append_history(text, result)
+            self._cache_put(source_language, text, result)
             yield result
             return
 
@@ -399,6 +447,8 @@ class Translator:
 
         deadline = time.monotonic() + self._timeout
         chunks = []
+        last_yield = 0.0
+        ttft_logged = False
         for chunk in stream:
             if time.monotonic() > deadline:
                 stream.close()
@@ -411,16 +461,35 @@ class Translator:
             if chunk.choices:
                 delta = chunk.choices[0].delta
                 if delta.content:
+                    if not ttft_logged:
+                        self._last_ttft_ms = (time.perf_counter() - t_start) * 1000
+                        ttft_logged = True
+                        log.debug(
+                            f"TTFT {self._last_ttft_ms:.0f}ms "
+                            f"(prompt tokens pending)"
+                        )
                     chunks.append(delta.content)
                     if not self._json_response:
-                        yield "".join(chunks)
+                        now = time.perf_counter()
+                        if now - last_yield >= _STREAM_YIELD_INTERVAL:
+                            last_yield = now
+                            yield "".join(chunks)
         result = "".join(chunks).strip()
         if self._json_response:
             result = self._extract_json_translation(result)
         self._warn_if_thinking_burned(result)
+        if not result and self._last_completion_tokens > 0:
+            # 流式响应中思维链占满预算导致正文为空 → 同步双倍预算重试，保证字幕不丢
+            log.warning(
+                f"Streaming translation empty after "
+                f"{self._last_completion_tokens} completion tokens; "
+                f"retrying with larger budget"
+            )
+            result = self._translate_sync(system_prompt, text)
         if self._check_repetition(result):
             raise RepetitionError(result)
         self._append_history(text, result)
+        self._cache_put(source_language, text, result)
         yield result
 
     def _extract_json_translation(self, raw: str) -> str:
@@ -432,6 +501,26 @@ class Translator:
         except (json.JSONDecodeError, TypeError):
             pass
         return raw
+
+    @staticmethod
+    def _postprocess_zh(text: str) -> str:
+        """中文音声字幕格式规整：去掉句号与 ♥/♡。
+
+        小模型（如 2B 档）有相当比例会无视 system_prompt 里的标点约束，
+        这里做一次零成本兜底，保证字幕风格与中文音声字幕组一致。
+        """
+        if not text:
+            return text
+        out = text.replace("\u2665", "").replace("\u2661", "")
+        out = out.replace("\u3002", "")
+        # 半角省略号 → 中文省略号（两/三个点都收）
+        out = out.replace("...", "\u2026").replace("..", "\u2026")
+        while out.endswith("."):
+            out = out[:-1]
+        # 半角标点 → 全角（音声字幕一律全角）
+        for a, b in (("!", "\uff01"), ("?", "\uff1f"), (",", "\uff0c"), ("~", "\uff5e")):
+            out = out.replace(a, b)
+        return out.strip()
 
     def _warn_if_thinking_burned(self, result: str):
         """Diagnose empty completions caused by an unclosed thinking mode."""
@@ -453,7 +542,7 @@ class Translator:
                 return True
         return False
 
-    def _translate_sync(self, system_prompt, text):
+    def _translate_sync(self, system_prompt, text, _allow_retry=True):
         kwargs = self._build_request_kwargs(system_prompt, text, stream=False)
         resp = self._client.chat.completions.create(**kwargs)
         self._last_prompt_tokens = 0
@@ -465,7 +554,24 @@ class Translator:
         if self._json_response:
             result = self._extract_json_translation(result)
         self._warn_if_thinking_burned(result)
-        return result
+        if (
+            _allow_retry
+            and not result
+            and self._last_completion_tokens > 0
+        ):
+            # 思维链模型可能把全部预算耗在思考上导致正文为空
+            # （finish_reason=length）；用双倍预算同步重试一次，保证字幕不丢。
+            log.warning(
+                f"Translation empty after {self._last_completion_tokens} completion "
+                f"tokens (likely thinking overflow); retrying with larger budget"
+            )
+            saved = self._max_tokens
+            try:
+                self._max_tokens = min(max(int(saved * 2), 1024), 4096)
+                return self._translate_sync(system_prompt, text, _allow_retry=False)
+            finally:
+                self._max_tokens = saved
+        return self._postprocess_zh(result)
 
     def _translate_streaming(self, system_prompt, text):
         self._last_prompt_tokens = 0
@@ -498,4 +604,4 @@ class Translator:
         if self._json_response:
             result = self._extract_json_translation(result)
         self._warn_if_thinking_burned(result)
-        return result
+        return self._postprocess_zh(result)

@@ -4,6 +4,7 @@ import re
 import sys
 import threading
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont
@@ -29,8 +30,15 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from model_manager import download_asr, download_silero
+from model_manager import download_asr, download_silero, download_whisper_vad
 from i18n import t, get_lang
+from tts_engine import (
+    FISH_AUDIO_MODELS,
+    FISH_EMOTION_MODES,
+    TTS_PROVIDER_REGISTRY,
+    fetch_fish_audio_voices,
+    tts_profile_defaults,
+)
 
 log = logging.getLogger("LiveTranslate.Dialogs")
 
@@ -70,6 +78,260 @@ def make_scroll_area(content: QWidget) -> QScrollArea:
     area.setFrameShape(QFrame.Shape.NoFrame)
     area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     return area
+
+
+class TTSEditDialog(QDialog):
+    _voices_fetched = pyqtSignal(object, str)
+
+    def __init__(self, parent=None, profile=None):
+        super().__init__(parent)
+        self.setWindowTitle(t("tts_edit_profile" if profile else "tts_add_profile"))
+        self.setMinimumWidth(460)
+        self._voice_labels = {}
+        root = QVBoxLayout(self)
+        content = QWidget()
+        self._form = form = QFormLayout(content)
+        form.setContentsMargins(0, 0, 0, 0)
+        self._provider = QComboBox()
+        for provider in TTS_PROVIDER_REGISTRY:
+            self._provider.addItem(t(f"tts_provider_{provider}"), provider)
+        self._name, self._api_base, self._api_key, self._model = (QLineEdit() for _ in range(4))
+        self._api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self._reuse_key = QCheckBox(t("tts_reuse_key"))
+        self._fish_model = QComboBox()
+        self._fish_model.setEditable(True)
+        for model_id, label_key in FISH_AUDIO_MODELS:
+            self._fish_model.addItem(t(label_key), model_id)
+        self._fish_model.setToolTip(t("tts_fish_model_hint"))
+        self._fetch_row = QWidget()
+        fetch_layout = QHBoxLayout(self._fetch_row)
+        fetch_layout.setContentsMargins(0, 0, 0, 0)
+        self._fetch_voices_btn = QPushButton(t("tts_fetch_voices"))
+        self._fetch_voices_btn.clicked.connect(self._start_fetch_voices)
+        self._fetch_status = QLabel()
+        self._fetch_status.setWordWrap(True)
+        fetch_layout.addWidget(self._fetch_voices_btn)
+        fetch_layout.addWidget(self._fetch_status, 1)
+        self._voices = QTextEdit()
+        self._voices.setPlaceholderText(t("tts_voices_hint"))
+        self._voices.setMaximumHeight(75)
+        self._voice, self._format, self._method, self._proxy = (QComboBox() for _ in range(4))
+        self._emotion_mode = QComboBox()
+        self._emotion_mode.setEditable(True)
+        for mode_key in FISH_EMOTION_MODES:
+            i18n_key = "tts_emotion_" + mode_key.replace(" ", "_")
+            self._emotion_mode.addItem(t(i18n_key), mode_key)
+        self._method.addItems(["POST", "GET"])
+        for mode in ("none", "system", "custom"):
+            self._proxy.addItem(t(f"proxy_{mode}"), mode)
+        self._proxy_url = QLineEdit()
+        self._proxy_url.setPlaceholderText("http://127.0.0.1:7890")
+        self._timeout = QDoubleSpinBox()
+        self._timeout.setRange(1, 120)
+        self._timeout.setSuffix(" s")
+        self._pcm_rate, self._pcm_channels = QSpinBox(), QSpinBox()
+        self._pcm_rate.setRange(1000, 384000)
+        self._pcm_channels.setRange(1, 32)
+        self._extra_body, self._request_fields = QTextEdit(), QTextEdit()
+        for editor in (self._extra_body, self._request_fields):
+            editor.setMaximumHeight(70)
+        self._request_fields.setPlaceholderText('{"text": "input", "speed": null}')
+        self._request_fields.setToolTip(t("tts_request_fields_hint"))
+        for label, field in (
+            ("tts_provider", self._provider), ("label_display_name", self._name),
+            ("label_api_base", self._api_base), ("label_api_key", self._api_key),
+            ("", self._reuse_key), ("label_model", self._model),
+            ("tts_fish_model", self._fish_model),
+            ("", self._fetch_row), ("tts_voices", self._voices),
+            ("tts_default_voice", self._voice), ("tts_emotion_mode", self._emotion_mode),
+            ("tts_format", self._format),
+            ("tts_http_method", self._method), ("label_proxy", self._proxy),
+            ("label_proxy_url", self._proxy_url), ("label_timeout", self._timeout),
+            ("tts_pcm_rate", self._pcm_rate), ("tts_pcm_channels", self._pcm_channels),
+            ("label_extra_body", self._extra_body), ("tts_request_fields", self._request_fields),
+        ):
+            form.addRow(t(label), field) if label else form.addRow(field)
+        root.addWidget(make_scroll_area(content))
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self._validate)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+        self._voices_fetched.connect(self._on_voices_fetched, Qt.ConnectionType.QueuedConnection)
+        self._voices.textChanged.connect(self._refresh_voices)
+        self._proxy.currentIndexChanged.connect(self._refresh_proxy)
+        profile = profile or tts_profile_defaults()
+        self._provider.setCurrentIndex(self._provider.findData(profile["provider"]))
+        self._populate(profile)
+        self._provider.currentIndexChanged.connect(
+            lambda: self._populate(tts_profile_defaults(self._provider.currentData()))
+        )
+        self.resize(500, min(680, available_screen_height(self)))
+
+    def _populate(self, profile):
+        provider = profile["provider"]
+        local = provider == "local_http"
+        fish = provider == "fish_audio"
+        self._voice_labels = dict(profile.get("voice_labels") or {})
+        self._fetch_status.setText("")
+        self._form.setRowVisible(self._model, provider not in ("deepseek", "fish_audio"))
+        self._form.setRowVisible(self._fish_model, fish)
+        self._form.setRowVisible(self._reuse_key, provider == "deepseek")
+        self._form.setRowVisible(self._fetch_row, fish)
+        self._form.setRowVisible(self._emotion_mode, fish)
+        self._model.setToolTip("")
+        for field in (self._method, self._pcm_rate, self._pcm_channels, self._request_fields):
+            self._form.setRowVisible(field, local)
+        for field, key in ((self._name, "name"), (self._api_base, "api_base"),
+                           (self._api_key, "api_key"), (self._model, "model")):
+            field.setText(profile[key])
+        fish_model_val = profile.get("model") or "s3-pro"
+        m_idx = self._fish_model.findData(fish_model_val)
+        if m_idx >= 0:
+            self._fish_model.setCurrentIndex(m_idx)
+        else:
+            self._fish_model.setCurrentText(fish_model_val)
+        if profile["name"] == TTS_PROVIDER_REGISTRY[provider].display_name:
+            self._name.setText(t(f"tts_provider_{provider}"))
+        self._reuse_key.setChecked(profile["reuse_translation_key"])
+        self._format.clear()
+        for audio_format in (("auto", "pcm", "wav") if local else ("pcm", "wav")):
+            self._format.addItem(t("tts_format_auto") if audio_format == "auto" else audio_format.upper(), audio_format)
+        self._format.setCurrentIndex(self._format.findData(profile["response_format"]))
+        self._voices.setPlainText("\n".join(profile["voices"]))
+        self._refresh_voices()
+        self._voice.setCurrentIndex(self._voice.findData(profile["voice"]))
+        emotion_val = profile.get("emotion_mode", "auto" if fish else "off")
+        e_idx = self._emotion_mode.findData(emotion_val)
+        if e_idx >= 0:
+            self._emotion_mode.setCurrentIndex(e_idx)
+        else:
+            self._emotion_mode.setCurrentText(emotion_val)
+        self._method.setCurrentText(profile["method"])
+        proxy = profile["proxy"]
+        is_custom = proxy not in ("none", "system", "")
+        self._proxy.setCurrentIndex(self._proxy.findData("custom" if is_custom else proxy or "none"))
+        self._proxy_url.setText(proxy if is_custom else "")
+        self._refresh_proxy()
+        self._timeout.setValue(profile["timeout"])
+        self._pcm_rate.setValue(profile["pcm_sample_rate"])
+        self._pcm_channels.setValue(profile["pcm_channels"])
+        for editor, key in ((self._extra_body, "extra_body"), (self._request_fields, "request_fields")):
+            editor.setPlainText(json.dumps(profile[key], ensure_ascii=False, indent=2) if profile.get(key) else "")
+
+    def _start_fetch_voices(self):
+        api_key = self._api_key.text().strip()
+        api_base = self._api_base.text().strip()
+        proxy_mode = self._proxy.currentData()
+        proxy = self._proxy_url.text().strip() if proxy_mode == "custom" else proxy_mode
+        timeout = self._timeout.value()
+        self._fetch_voices_btn.setEnabled(False)
+        self._fetch_status.setText(t("tts_fetch_voices_pending"))
+
+        def _worker():
+            try:
+                voices = fetch_fish_audio_voices(api_base, api_key, proxy=proxy, timeout=timeout)
+                self._voices_fetched.emit(voices, "")
+            except Exception as exc:
+                self._voices_fetched.emit(None, str(exc))
+
+        threading.Thread(target=_worker, daemon=True, name="FishVoicesFetch").start()
+
+    def _on_voices_fetched(self, voices, error):
+        self._fetch_voices_btn.setEnabled(True)
+        if error:
+            self._fetch_status.setText(t("tts_fetch_voices_error").format(detail=error))
+            return
+        if not voices:
+            self._fetch_status.setText(t("tts_fetch_voices_empty"))
+            return
+        self._voice_labels = {vid: title for vid, title in voices}
+        self._voices.setPlainText("\n".join(vid for vid, _ in voices))
+        self._refresh_voices()
+        self._fetch_status.setText(t("tts_fetch_voices_done").format(count=len(voices)))
+
+    def _voice_ids(self):
+        values = re.split(r"[,，\n]", self._voices.toPlainText())
+        return list(dict.fromkeys(value.strip() for value in values if value.strip()))
+
+    def _refresh_voices(self):
+        previous = self._voice.currentData()
+        self._voice.clear()
+        labels = dict(TTS_PROVIDER_REGISTRY[self._provider.currentData()].default_voices)
+        for voice in self._voice_ids():
+            label = self._voice_labels.get(voice) or t(labels.get(voice, voice))
+            self._voice.addItem(label, voice)
+        index = self._voice.findData(previous)
+        if index >= 0:
+            self._voice.setCurrentIndex(index)
+
+    def _refresh_proxy(self):
+        self._proxy_url.setEnabled(self._proxy.currentData() == "custom")
+
+    def _selected_fish_model(self):
+        idx = self._fish_model.currentIndex()
+        if idx >= 0 and self._fish_model.currentText() == self._fish_model.itemText(idx):
+            data = self._fish_model.itemData(idx)
+            if isinstance(data, str) and data.strip():
+                return data.strip()
+        return self._fish_model.currentText().strip() or "s3-pro"
+
+    def _selected_emotion_mode(self):
+        idx = self._emotion_mode.currentIndex()
+        if idx >= 0 and self._emotion_mode.currentText() == self._emotion_mode.itemText(idx):
+            data = self._emotion_mode.itemData(idx)
+            if isinstance(data, str):
+                return data
+        return self._emotion_mode.currentText().strip() or "off"
+
+    def _validate(self):
+        try:
+            data = self.get_data()
+        except (ValueError, TypeError):
+            QMessageBox.warning(self, t("error_title"), t("tts_invalid_json"))
+            return
+        if not data["name"] or not data["voices"] or (data["provider"] == "openai_compat" and not data["model"]):
+            QMessageBox.warning(self, t("error_title"), t("tts_required_fields"))
+            return
+        try:
+            api_url = urlsplit(data["api_base"])
+            valid = api_url.scheme in ("http", "https") and bool(api_url.hostname)
+            _ = api_url.port
+            if self._proxy.currentData() == "custom":
+                proxy_url = urlsplit(data["proxy"])
+                valid = valid and proxy_url.scheme in ("http", "https", "socks5", "socks5h") and bool(proxy_url.hostname)
+                _ = proxy_url.port
+        except ValueError:
+            valid = False
+        if not valid:
+            QMessageBox.warning(self, t("error_title"), t("tts_invalid_url"))
+            return
+        self.accept()
+
+    def get_data(self):
+        extra = json.loads(self._extra_body.toPlainText().strip() or "{}")
+        fields = json.loads(self._request_fields.toPlainText().strip() or "{}")
+        if not isinstance(extra, dict) or not isinstance(fields, dict) or any(
+            key not in ("text", "model", "voice", "speed") or not (value is None or isinstance(value, str))
+            for key, value in fields.items()
+        ):
+            raise ValueError("Invalid TTS JSON")
+        proxy = self._proxy.currentData()
+        voice_ids = self._voice_ids()
+        labels = {k: v for k, v in self._voice_labels.items() if k in voice_ids}
+        provider = self._provider.currentData()
+        model_val = self._selected_fish_model() if provider == "fish_audio" else self._model.text().strip()
+        return {
+            "provider": provider, "name": self._name.text().strip(),
+            "api_base": self._api_base.text().strip(), "api_key": self._api_key.text().strip(),
+            "reuse_translation_key": self._reuse_key.isChecked(), "model": model_val,
+            "voices": voice_ids, "voice": self._voice.currentData(), "voice_labels": labels,
+            "emotion_mode": self._selected_emotion_mode(),
+            "response_format": self._format.currentData(), "method": self._method.currentText(),
+            "proxy": self._proxy_url.text().strip() if proxy == "custom" else proxy,
+            "timeout": self._timeout.value(), "extra_body": extra, "request_fields": fields,
+            "pcm_sample_rate": self._pcm_rate.value(), "pcm_channels": self._pcm_channels.value(),
+        }
 
 SETTINGS_FILE = None  # set by control_panel on import
 _save_settings = None  # set by control_panel on import
@@ -431,11 +693,16 @@ class ModelDownloadDialog(QDialog):
             for m in self._missing:
                 if m["type"] == "silero-vad":
                     download_silero(proxy=self._proxy)
+                elif m["type"] == "whisper-vad":
+                    # Must precede the generic "whisper-" branch below, which
+                    # would otherwise read this type as Whisper size "vad".
+                    download_whisper_vad(proxy=self._proxy)
                 elif m["type"] in (
                     "sensevoice",
                     "funasr-nano",
                     "funasr-mlt-nano",
                     "anime-whisper",
+                    "kotoba-whisper",
                 ):
                     download_asr(m["type"], hub=self._hub, proxy=self._proxy)
                 elif m["type"].startswith("funasr:"):
@@ -574,7 +841,7 @@ class ModelEditDialog(QDialog):
 
         self._adv_max_tokens = QSpinBox()
         self._adv_max_tokens.setRange(1, 32768)
-        self._adv_max_tokens.setValue(256)
+        self._adv_max_tokens.setValue(1024)
 
         self._adv_freq_penalty = QDoubleSpinBox()
         self._adv_freq_penalty.setRange(-2.0, 2.0)

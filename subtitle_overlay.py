@@ -3,7 +3,7 @@ import os
 
 import psutil
 from i18n import t, LANGUAGES
-from PyQt6.QtCore import QPoint, QPropertyAnimation, QEasingCurve, QSize, Qt, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QPoint, QPropertyAnimation, QEasingCurve, QSignalBlocker, QSize, Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QCursor, QFont
 from PyQt6.QtWidgets import (
     QApplication,
@@ -597,6 +597,7 @@ class DragHandle(QWidget):
 
     settings_clicked = pyqtSignal()
     subtitle_clicked = pyqtSignal()
+    tts_toggled = pyqtSignal(bool)
     click_through_toggled = pyqtSignal(bool)
     topmost_toggled = pyqtSignal(bool)
     auto_scroll_toggled = pyqtSignal(bool)
@@ -658,6 +659,17 @@ class DragHandle(QWidget):
         self._subtitle_btn = _btn(t("subtitle"))
         self._subtitle_btn.clicked.connect(self.subtitle_clicked.emit)
         row1.addWidget(self._subtitle_btn)
+
+        self._tts_btn = _btn(t("tts_toggle"), t("tts_enable"))
+        self._tts_btn.setCheckable(True)
+        self._tts_btn.setStyleSheet(_BTN_CSS + """
+            QPushButton:checked {
+                background: rgba(80,180,80,80);
+                color: #ddd;
+            }
+        """)
+        self._tts_btn.toggled.connect(self.tts_toggled.emit)
+        row1.addWidget(self._tts_btn)
 
         self._running = False
         self._start_stop_btn = _btn(t("paused"))
@@ -878,6 +890,10 @@ class DragHandle(QWidget):
             ) if checked else _BTN_CSS
         )
 
+    def set_tts_enabled(self, enabled: bool):
+        with QSignalBlocker(self._tts_btn):
+            self._tts_btn.setChecked(enabled)
+
 
 class SubtitleOverlay(QWidget):
     """Chat-style overlay window for displaying live transcription."""
@@ -900,6 +916,7 @@ class SubtitleOverlay(QWidget):
     hide_requested = pyqtSignal()
     quit_requested = pyqtSignal()
     subtitle_toggled = pyqtSignal()
+    tts_toggled = pyqtSignal(bool)
     mode_changed = pyqtSignal(str)  # "full" or "compact"
     position_changed = pyqtSignal()
 
@@ -962,6 +979,7 @@ class SubtitleOverlay(QWidget):
         self._handle = DragHandle()
         self._handle.settings_clicked.connect(self.settings_requested.emit)
         self._handle.subtitle_clicked.connect(self.subtitle_toggled.emit)
+        self._handle.tts_toggled.connect(self.tts_toggled.emit)
         self._handle.click_through_toggled.connect(self._set_click_through)
         self._handle.topmost_toggled.connect(self._set_topmost)
         self._handle.taskbar_toggled.connect(self._set_taskbar)
@@ -1129,6 +1147,9 @@ class SubtitleOverlay(QWidget):
 
     def set_subtitle_checked(self, checked: bool):
         self._handle.set_subtitle_checked(checked)
+
+    def set_tts_enabled(self, enabled: bool):
+        self._handle.set_tts_enabled(enabled)
 
     @pyqtSlot(float, float, object)
     def _on_update_monitor(self, rms: float, vad_conf: float, mic_rms):

@@ -5,6 +5,8 @@ import time
 import numpy as np
 import pyaudiowpatch as pyaudio
 
+from edge_tab_capture import TabAudioServer
+
 log = logging.getLogger("LiveTranslate.Audio")
 
 DEVICE_CHECK_INTERVAL = 2.0  # seconds
@@ -74,6 +76,13 @@ class AudioCapture:
         self._loopback_disabled = False
         self._lock = threading.Lock()
         self._restart_event = threading.Event()
+        # Capture source: "system" (WASAPI loopback) or "edge_tab" (Edge extension WS)
+        self._audio_source = "system"
+        self._tab_server = None
+        self._tab_tts_muted = False
+        self._tab_lock = threading.Lock()
+        self._is_tts_speaking = None
+        self._chunk_samples = int(sample_rate * chunk_duration)
         # Microphone input
         self._mic_device_name = None
         self._mic_stream = None
@@ -81,6 +90,13 @@ class AudioCapture:
         self._mic_native_channels = 1
         self._mic_restart_event = threading.Event()
         self._mic_buf = np.array([], dtype=np.float32)
+        # 轻量 AGC（自动增益）：低语/轻声抬升到可识别电平，只影响 VAD/ASR
+        # 目标 RMS 0.05：低语(≈0.02-0.03)能真正被放大供 anime-whisper 解码
+        # （实测 raw 0.025 的极轻声/低语段需放大到 0.05 才可识别）
+        self._agc_target_rms = 0.05
+        self._agc_max_gain = 12.0
+        self._agc_floor_rms = 0.0005  # 低于此电平视为纯静音，不放大
+        self._agc_gain = 1.0
 
     def _get_wasapi_info(self):
         for i in range(self._pa.get_host_api_count()):
@@ -230,6 +246,58 @@ class AudioCapture:
         if self._running:
             self._mic_restart_event.set()
 
+    def set_source(self, source):
+        """Change capture source at runtime: 'system' (WASAPI loopback) or 'edge_tab'."""
+        source = source or "system"
+        if source not in ("system", "edge_tab"):
+            source = "system"
+        if source == self._audio_source:
+            return
+        log.info(f"Capture source changed: {self._audio_source} -> {source}")
+        self._audio_source = source
+        if self._running:
+            self._restart_event.set()
+
+    def get_tab_status(self):
+        """Edge 标签页音频连接状态，供设置面板轮询显示。"""
+        if self._tab_server is None:
+            return None
+        return self._tab_server.status()
+
+    def set_tab_tts_mute(self, muted: bool):
+        with self._tab_lock:
+            if self._tab_tts_muted == muted:
+                return
+            self._tab_tts_muted = muted
+            if self._tab_server is not None:
+                self._tab_server.set_tts_mute(muted)
+
+    def set_loopback_mute_gate(self, is_speaking_fn):
+        self._is_tts_speaking = is_speaking_fn
+
+    def _guard_loopback(self, audio):
+        gate = self._is_tts_speaking
+        if self._audio_source == "system" and gate is not None and gate():
+            return np.zeros_like(audio)
+        return audio
+
+    def _ensure_tab_server(self):
+        with self._tab_lock:
+            if self._tab_server is None:
+                self._tab_server = TabAudioServer(
+                    sample_rate=self.sample_rate,
+                    chunk_samples=self._chunk_samples,
+                )
+                self._tab_server.set_tts_mute(self._tab_tts_muted)
+                self._tab_server.start()
+
+    def _stop_tab_server(self):
+        with self._tab_lock:
+            server = self._tab_server
+            self._tab_server = None
+        if server is not None:
+            server.stop()
+
     def set_device(self, device_name):
         """Change capture device at runtime. None = system default, '__disabled__' = off."""
         if device_name == self._device_name:
@@ -257,14 +325,19 @@ class AudioCapture:
         return audio
 
     def _restart_stream(self):
-        """Restart stream with new default device."""
+        """Restart stream with new default device (or switch capture source)."""
         with self._lock:
             self._close_stream()
             self._pa.terminate()
             self._pa = pyaudio.PyAudio()
-            if not self._loopback_disabled:
+            if self._audio_source == "edge_tab":
+                self._ensure_tab_server()
+                log.info("Capture source: edge_tab (loopback closed)")
+            elif not self._loopback_disabled:
+                self._stop_tab_server()
                 self._open_stream()
             else:
+                self._stop_tab_server()
                 log.info("Loopback disabled (mic-only mode)")
             # Re-open mic if active
             if self._mic_device_name:
@@ -309,11 +382,11 @@ class AudioCapture:
                 else:
                     log.info("Mic disabled")
 
-            # Auto-switch only when using system default
+            # Auto-switch only when using system default (not in tab mode)
             now = time.monotonic()
             if now - last_device_check > DEVICE_CHECK_INTERVAL:
                 last_device_check = now
-                if self._device_name is None:
+                if self._device_name is None and self._audio_source != "edge_tab":
                     try:
                         current_default = self._query_current_default()
                         if (
@@ -333,9 +406,24 @@ class AudioCapture:
                     except Exception as e:
                         log.warning(f"Device check error: {e}")
 
-            # Read loopback chunk or generate silence for mic-only mode
+            # Read loopback chunk, Edge tab chunk, or generate silence for mic-only mode
             loopback_audio = None
-            if self._loopback_disabled:
+            if self._audio_source == "edge_tab":
+                chunk = None
+                if self._tab_server is not None:
+                    chunk = self._tab_server.get_chunk(timeout=self.chunk_duration)
+                    if chunk is None and self._tab_server.connected:
+                        # 连接中但队列短暂为空（扩展/网络抖动）：
+                        # 等待回补，绝不把静音缝进语音中间——否则 VAD 会把
+                        # 正在说的话腰斩成静音、ASR 听错字。0.6s 足够吸收
+                        # 真实世界的一次性抖动（扩展侧 AudioWorklet 持续推流）。
+                        chunk = self._tab_server.get_chunk(timeout=0.6)
+                if chunk is None:
+                    # 未连接/长断流（>0.6s）：补静音，保证 VAD 能正常收尾、ASR 不悬挂
+                    time.sleep(self.chunk_duration)
+                    chunk = np.zeros(self._chunk_samples, dtype=np.float32)
+                loopback_audio = chunk
+            elif self._loopback_disabled:
                 time.sleep(self.chunk_duration)
                 n_samples = int(self.sample_rate * self.chunk_duration)
                 loopback_audio = np.zeros(n_samples, dtype=np.float32)
@@ -388,7 +476,7 @@ class AudioCapture:
                 continue
 
             # Mix: take matching length from mic buffer
-            audio = loopback_audio
+            audio = loopback_audio = self._guard_loopback(loopback_audio)
             mic_rms = None
             if len(self._mic_buf) > 0:
                 n = len(loopback_audio)
@@ -402,15 +490,56 @@ class AudioCapture:
                 mic_rms = float(np.sqrt(np.mean(mic_chunk**2)))
                 audio = loopback_audio + mic_chunk
 
+            # 轻量 AGC：把低语/轻声抬升到可识别电平（只影响 VAD/ASR，
+            # 不影响扩展回放与用户听到的声音）。低语是 ASMR 常态，
+            # 不抬升会整句低于 silero 门限导致"识别不到"。
+            audio = self._apply_agc(audio)
+
             try:
                 self.audio_queue.put_nowait((audio, mic_rms))
             except queue.Full:
                 self.audio_queue.get_nowait()
                 self.audio_queue.put_nowait((audio, mic_rms))
+                # 可观测性：丢块原本完全静默，音频空洞无法用日志排除
+                self._stats_dropped_chunks = getattr(self, "_stats_dropped_chunks", 0) + 1
+                if self._stats_dropped_chunks % 50 == 1:
+                    log.warning(
+                        f"Audio queue full (maxsize={self.audio_queue.maxsize}), "
+                        f"dropped oldest chunk; total dropped={self._stats_dropped_chunks}"
+                    )
+
+    def _apply_agc(self, audio: np.ndarray) -> np.ndarray:
+        """轻量自动增益：对低电平语音（低语/耳语）做平滑抬升。
+
+        - 目标 RMS 0.02（约 -34 dBFS），最大增益 8x；
+        - 低于 _agc_floor_rms 视为纯静音，不放大（避免噪声泵动）；
+        - 增益按块平滑（快起音、慢释放），避免"呼吸泵动"听感伪影
+          （本路径只进 VAD/ASR，不影响扩展回放）。
+        """
+        try:
+            rms = float(np.sqrt(np.mean(audio**2)))
+        except Exception:
+            return audio
+        if rms < self._agc_floor_rms:
+            # 纯静音：缓慢回落到 1.0，不放大
+            self._agc_gain += (1.0 - self._agc_gain) * 0.05
+            return audio
+        if rms < self._agc_target_rms:
+            target_gain = min(self._agc_max_gain, self._agc_target_rms / max(rms, 1e-6))
+            # 快起音（0.4）慢释放（0.05）
+            alpha = 0.4 if target_gain >= self._agc_gain else 0.05
+            self._agc_gain += (target_gain - self._agc_gain) * alpha
+            return audio * self._agc_gain
+        # 电平足够：快速回落
+        self._agc_gain += (1.0 - self._agc_gain) * 0.4
+        return audio
 
     def start(self):
         self._loopback_disabled = self._device_name == "__disabled__"
-        if not self._loopback_disabled:
+        if self._audio_source == "edge_tab":
+            self._ensure_tab_server()
+            log.info("Capture source: edge_tab")
+        elif not self._loopback_disabled:
             self._open_stream()
         else:
             log.info("Loopback disabled (mic-only mode)")
@@ -430,6 +559,7 @@ class AudioCapture:
             self._read_thread.join(timeout=3)
         self._close_stream()
         self._close_mic_stream()
+        self._stop_tab_server()
         log.info("Audio capture stopped")
 
     def get_audio(self, timeout=1.0):

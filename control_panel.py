@@ -8,10 +8,12 @@ from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QColorDialog,
     QComboBox,
     QDoubleSpinBox,
     QFontComboBox,
+    QFormLayout,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -32,13 +34,17 @@ from PyQt6.QtWidgets import (
 from benchmark import run_benchmark
 from dialogs import (
     ModelEditDialog,
+    TTSEditDialog,
     available_screen_height,
     make_scroll_area,
 )
 from model_manager import (
     DEFAULT_FUNASR_MODEL,
     MODELS_DIR,
+    WHISPER_VAD_DISPLAY,
+    WHISPER_VAD_ESTIMATED_BYTES,
     _WHISPER_SIZES,
+    is_whisper_vad_cached,
     dir_size,
     funasr_model_options,
     funasr_supports_padding,
@@ -51,6 +57,12 @@ from model_manager import (
 )
 from i18n import t, LANGUAGES
 from subtitle_settings import SubtitleSettingsWidget
+from tts_engine import (
+    FISH_AUDIO_MODELS,
+    TTS_PROVIDER_REGISTRY,
+    fetch_fish_audio_voices,
+    load_tts_settings,
+)
 
 log = logging.getLogger("LiveTranslate.Panel")
 
@@ -88,6 +100,11 @@ class ControlPanel(QWidget):
     model_changed = pyqtSignal(dict)
     models_list_changed = pyqtSignal(list, int)
     subtitle_settings_changed = pyqtSignal(dict)
+    tts_settings_changed = pyqtSignal(dict)
+    tts_profile_changed = pyqtSignal(dict)
+    tts_test_requested = pyqtSignal()
+    tts_test_result = pyqtSignal(str, str)
+    _tts_voices_fetched = pyqtSignal(int, object, str)
     _bench_result = pyqtSignal(str)
     _cache_result = pyqtSignal(list)
     reset_positions = pyqtSignal()
@@ -107,11 +124,11 @@ class ControlPanel(QWidget):
             self._current_settings = {
                 "vad_mode": "silero",
                 "vad_threshold": config["asr"]["vad_threshold"],
-                "energy_threshold": 0.02,
+                "energy_threshold": 0.004,
                 "min_speech_duration": config["asr"]["min_speech_duration"],
                 "max_speech_duration": config["asr"]["max_speech_duration"],
                 "silence_mode": "auto",
-                "silence_duration": 0.8,
+                "silence_duration": 0.55,
                 "asr_language": config["asr"].get("language", "auto"),
                 "asr_engine": "funasr",
                 "funasr_model": config["asr"].get(
@@ -163,14 +180,17 @@ class ControlPanel(QWidget):
             "whisper_pad_seconds",
             config["asr"].get("whisper_pad_seconds", 0.5),
         )
+        self._current_settings.update(load_tts_settings(config, self._current_settings))
 
         layout = QVBoxLayout(self)
         tabs = QTabWidget()
 
         tabs.addTab(make_scroll_area(self._create_vad_tab()), t("tab_vad_asr"))
+        self._update_vad_group_visibility(self._vad_mode.currentIndex())
         tabs.addTab(
             make_scroll_area(self._create_translation_tab()), t("tab_translation")
         )
+        tabs.addTab(make_scroll_area(self._create_tts_tab()), t("tab_tts"))
         tabs.addTab(make_scroll_area(self._create_style_tab()), t("tab_style"))
         tabs.addTab(make_scroll_area(self._create_subtitle_tab()), t("tab_subtitle"))
         tabs.addTab(self._create_benchmark_tab(), t("tab_benchmark"))
@@ -190,8 +210,16 @@ class ControlPanel(QWidget):
         self._save_timer.setInterval(300)
         self._save_timer.timeout.connect(self._do_auto_save)
 
+        self._tts_save_timer = QTimer()
+        self._tts_save_timer.setSingleShot(True)
+        self._tts_save_timer.setInterval(300)
+        self._tts_save_timer.timeout.connect(lambda: _save_settings(self._current_settings))
+
         # Fit initial height based on whisper group visibility
         QTimer.singleShot(0, self._fit_height)
+        # Past this point a VAD-mode change may prompt for a model download;
+        # during construction the widgets are still being built.
+        self._ui_ready = True
 
     def _fit_height(self):
         """Resize to content height, clamped to the screen (issue #39)."""
@@ -217,6 +245,7 @@ class ControlPanel(QWidget):
                 f"[{t('asr_accurate')}] Whisper (faster-whisper)",
                 f"[{t('asr_fast')}] FunASR",
                 "Anime-Whisper (ja, anime/galgame)",
+                "Kotoba-Whisper v2.2 (ja, kotoba)",
                 "Remote Whisper (remote GPU server)",
             ]
         )
@@ -224,7 +253,8 @@ class ControlPanel(QWidget):
             "whisper": 0,
             "funasr": 1,
             "anime-whisper": 2,
-            "remote-whisper": 3,
+            "kotoba-whisper": 3,
+            "remote-whisper": 4,
         }
         engine_idx = engine_map_idx.get(s.get("asr_engine"), 0)
         self._asr_engine.setCurrentIndex(engine_idx)
@@ -339,6 +369,28 @@ class ControlPanel(QWidget):
         asr_layout.addWidget(self._audio_device, 6, 1)
         self._audio_device.currentIndexChanged.connect(self._auto_save)
 
+        self._audio_source = QComboBox()
+        self._audio_source.addItems(
+            [t("audio_source_system"), t("audio_source_edge_tab")]
+        )
+        saved_source = s.get("audio_source", "system")
+        self._audio_source.setCurrentIndex(0 if saved_source != "edge_tab" else 1)
+        self._audio_source.setToolTip(t("audio_source_tooltip"))
+        asr_layout.addWidget(QLabel(t("label_audio_source")), 7, 0)
+        asr_layout.addWidget(self._audio_source, 7, 1)
+        self._audio_source.currentIndexChanged.connect(self._auto_save)
+
+        self._tab_status_label = QLabel("")
+        self._tab_status_label.setWordWrap(True)
+        self._tab_status_label.setStyleSheet("color:#666; font-size:11px;")
+        asr_layout.addWidget(self._tab_status_label, 8, 0, 1, 2)
+
+        self._tab_status_provider = None
+        self._tab_status_timer = QTimer(self)
+        self._tab_status_timer.setInterval(1000)
+        self._tab_status_timer.timeout.connect(self._update_tab_status)
+        self._tab_status_timer.start()
+
         self._mic_device = QComboBox()
         self._mic_device.addItem(t("mic_disabled"))
         self._mic_device.addItem(t("system_default"))
@@ -357,16 +409,16 @@ class ControlPanel(QWidget):
                 idx = self._mic_device.findText(saved_mic)
                 if idx >= 0:
                     self._mic_device.setCurrentIndex(idx)
-        asr_layout.addWidget(QLabel(t("label_mic")), 7, 0)
-        asr_layout.addWidget(self._mic_device, 7, 1)
+        asr_layout.addWidget(QLabel(t("label_mic")), 9, 0)
+        asr_layout.addWidget(self._mic_device, 9, 1)
         self._mic_device.currentIndexChanged.connect(self._auto_save)
 
         self._hub_combo = QComboBox()
         self._hub_combo.addItems([t("hub_modelscope"), t("hub_huggingface")])
         saved_hub = s.get("hub", "ms")
         self._hub_combo.setCurrentIndex(0 if saved_hub == "ms" else 1)
-        asr_layout.addWidget(QLabel(t("label_hub")), 8, 0)
-        asr_layout.addWidget(self._hub_combo, 8, 1)
+        asr_layout.addWidget(QLabel(t("label_hub")), 10, 0)
+        asr_layout.addWidget(self._hub_combo, 10, 1)
         self._hub_combo.currentIndexChanged.connect(self._auto_save)
 
         self._ui_lang_combo = QComboBox()
@@ -375,8 +427,8 @@ class ControlPanel(QWidget):
 
         saved_lang = s.get("ui_lang", get_lang())
         self._ui_lang_combo.setCurrentIndex(0 if saved_lang == "en" else 1)
-        asr_layout.addWidget(QLabel(t("label_ui_lang")), 9, 0)
-        asr_layout.addWidget(self._ui_lang_combo, 9, 1)
+        asr_layout.addWidget(QLabel(t("label_ui_lang")), 11, 0)
+        asr_layout.addWidget(self._ui_lang_combo, 11, 1)
         self._ui_lang_combo.currentIndexChanged.connect(self._on_ui_lang_changed)
 
         layout.addWidget(asr_group)
@@ -418,21 +470,30 @@ class ControlPanel(QWidget):
         self._remote_url_edit.editingFinished.connect(self._auto_save)
         remote_layout.addWidget(self._remote_url_edit, 1)
         layout.addWidget(self._remote_group)
-        self._remote_group.setVisible(engine_idx == 3)
+        self._remote_group.setVisible(engine_idx == 4)
 
         mode_group = QGroupBox(t("group_vad_mode"))
         mode_layout = QVBoxLayout(mode_group)
         self._vad_mode = QComboBox()
-        self._vad_mode.addItems([t("vad_silero"), t("vad_energy"), t("vad_disabled")])
-        mode_map = {"silero": 0, "energy": 1, "disabled": 2}
-        self._vad_mode.setCurrentIndex(mode_map.get(s.get("vad_mode", "energy"), 1))
+        self._vad_mode.addItems(
+            [
+                t("vad_silero"),
+                t("vad_whisper_onnx"),
+                t("vad_energy"),
+                t("vad_disabled"),
+            ]
+        )
+        mode_map = {"silero": 0, "whisper-onnx": 1, "energy": 2, "disabled": 3}
+        # Fallback stays on energy (index 2) — index 1 is now whisper-onnx, and an
+        # unknown saved value must not silently pull in a model download prompt.
+        self._vad_mode.setCurrentIndex(mode_map.get(s.get("vad_mode", "energy"), 2))
         self._vad_mode.currentIndexChanged.connect(self._on_vad_mode_changed)
         self._vad_mode.currentIndexChanged.connect(self._auto_save)
         mode_layout.addWidget(self._vad_mode)
         layout.addWidget(mode_group)
 
-        silero_group = QGroupBox(t("group_silero_threshold"))
-        silero_layout = QGridLayout(silero_group)
+        self._silero_group = QGroupBox(t("group_silero_threshold"))
+        silero_layout = QGridLayout(self._silero_group)
         self._vad_threshold_slider = QSlider(Qt.Orientation.Horizontal)
         self._vad_threshold_slider.setRange(0, 100)
         vad_pct = int(s.get("vad_threshold", 0.5) * 100)
@@ -444,10 +505,59 @@ class ControlPanel(QWidget):
         silero_layout.addWidget(QLabel(t("label_threshold")), 0, 0)
         silero_layout.addWidget(self._vad_threshold_slider, 0, 1)
         silero_layout.addWidget(self._vad_threshold_label, 0, 2)
-        layout.addWidget(silero_group)
+        layout.addWidget(self._silero_group)
 
-        energy_group = QGroupBox(t("group_energy_threshold"))
-        energy_layout = QGridLayout(energy_group)
+        # Whisper-VAD (ONNX): the model emits a per-20ms-frame probability from a
+        # fixed 30 s window, so it has its own threshold scale (and its own batch
+        # size / energy gate) separate from Silero's.
+        self._whisper_vad_group = QGroupBox(t("group_whisper_vad"))
+        wv_layout = QGridLayout(self._whisper_vad_group)
+        self._whisper_vad_threshold = QSlider(Qt.Orientation.Horizontal)
+        self._whisper_vad_threshold.setRange(0, 100)
+        wv_pct = int(float(s.get("whisper_vad_threshold", 0.5)) * 100)
+        self._whisper_vad_threshold.setValue(wv_pct)
+        self._whisper_vad_threshold.valueChanged.connect(
+            self._on_whisper_vad_threshold_changed
+        )
+        self._whisper_vad_threshold.sliderReleased.connect(self._auto_save)
+        self._whisper_vad_threshold_label = QLabel(f"{wv_pct}%")
+        self._whisper_vad_threshold_label.setFont(
+            QFont("Consolas", 11, QFont.Weight.Bold)
+        )
+        wv_layout.addWidget(QLabel(t("label_threshold")), 0, 0)
+        wv_layout.addWidget(self._whisper_vad_threshold, 0, 1)
+        wv_layout.addWidget(self._whisper_vad_threshold_label, 0, 2)
+
+        self._whisper_vad_batch = QSpinBox()
+        self._whisper_vad_batch.setRange(8, 90)
+        self._whisper_vad_batch.setSingleStep(1)
+        self._whisper_vad_batch.setValue(int(s.get("whisper_vad_batch", 30)))
+        self._whisper_vad_batch.setSuffix(t("vad_batch_suffix"))
+        self._whisper_vad_batch.setToolTip(t("vad_batch_tooltip"))
+        self._whisper_vad_batch.valueChanged.connect(
+            self._on_whisper_vad_params_changed
+        )
+        wv_layout.addWidget(QLabel(t("label_vad_batch")), 1, 0)
+        wv_layout.addWidget(self._whisper_vad_batch, 1, 1)
+
+        self._whisper_vad_energy_gate = QDoubleSpinBox()
+        self._whisper_vad_energy_gate.setRange(0.0, 0.05)
+        self._whisper_vad_energy_gate.setDecimals(4)
+        self._whisper_vad_energy_gate.setSingleStep(0.0005)
+        self._whisper_vad_energy_gate.setValue(
+            float(s.get("whisper_vad_energy_gate", 0.002))
+        )
+        self._whisper_vad_energy_gate.setSpecialValueText(t("whisper_padding_off"))
+        self._whisper_vad_energy_gate.setToolTip(t("vad_energy_gate_tooltip"))
+        self._whisper_vad_energy_gate.valueChanged.connect(
+            self._on_whisper_vad_params_changed
+        )
+        wv_layout.addWidget(QLabel(t("label_vad_energy_gate")), 2, 0)
+        wv_layout.addWidget(self._whisper_vad_energy_gate, 2, 1)
+        layout.addWidget(self._whisper_vad_group)
+
+        self._energy_group = QGroupBox(t("group_energy_threshold"))
+        energy_layout = QGridLayout(self._energy_group)
         self._energy_slider = QSlider(Qt.Orientation.Horizontal)
         self._energy_slider.setRange(1, 100)
         energy_pm = int(s.get("energy_threshold", 0.03) * 1000)
@@ -459,7 +569,7 @@ class ControlPanel(QWidget):
         energy_layout.addWidget(QLabel(t("label_threshold")), 0, 0)
         energy_layout.addWidget(self._energy_slider, 0, 1)
         energy_layout.addWidget(self._energy_label, 0, 2)
-        layout.addWidget(energy_group)
+        layout.addWidget(self._energy_group)
 
         timing_group = QGroupBox(t("group_timing"))
         timing_layout = QGridLayout(timing_group)
@@ -490,7 +600,7 @@ class ControlPanel(QWidget):
         self._silence_duration = QDoubleSpinBox()
         self._silence_duration.setRange(0.1, 3.0)
         self._silence_duration.setSingleStep(0.1)
-        self._silence_duration.setValue(s.get("silence_duration", 0.8))
+        self._silence_duration.setValue(s.get("silence_duration", 0.55))
         self._silence_duration.setSuffix(" s")
         self._silence_duration.setEnabled(saved_smode != "auto")
         self._silence_duration.valueChanged.connect(self._on_timing_changed)
@@ -622,6 +732,286 @@ class ControlPanel(QWidget):
 
         layout.addStretch()
         return widget
+
+    def _create_tts_tab(self):
+        import audio_capture
+
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        settings = self._current_settings
+        for key, label in (
+            ("tts_enabled", "tts_enable"), ("tts_mute_tab", "tts_mute_tab"),
+            ("tts_sync_subtitle", "tts_sync_subtitle"), ("tts_loopback_guard", "tts_loopback_guard"),
+        ):
+            check = QCheckBox(t(label))
+            check.setChecked(settings[key])
+            check.toggled.connect(lambda value, name=key: self._set_tts_preference(name, value))
+            layout.addWidget(check)
+            if key == "tts_enabled":
+                self._tts_enabled_check = check
+
+        self._tts_form = form = QFormLayout()
+        voice_row = QHBoxLayout()
+        self._tts_voice = QComboBox()
+        self._tts_voice.currentIndexChanged.connect(self._on_tts_voice_changed)
+        self._tts_fetch_voices_btn = QPushButton(t("tts_fetch_voices"))
+        self._tts_fetch_voices_btn.clicked.connect(self._fetch_active_tts_voices)
+        self._tts_voices_fetched.connect(self._on_active_tts_voices_fetched, Qt.ConnectionType.QueuedConnection)
+        voice_row.addWidget(self._tts_voice, 1)
+        voice_row.addWidget(self._tts_fetch_voices_btn)
+        form.addRow(t("tts_voice"), voice_row)
+
+        self._tts_fish_model = QComboBox()
+        self._tts_fish_model.setEditable(True)
+        for model_id, label_key in FISH_AUDIO_MODELS:
+            self._tts_fish_model.addItem(t(label_key), model_id)
+        self._tts_fish_model.setToolTip(t("tts_fish_model_hint"))
+        self._tts_fish_model.currentIndexChanged.connect(self._on_tts_fish_model_changed)
+        self._tts_fish_model.lineEdit().editingFinished.connect(self._on_tts_fish_model_changed)
+        form.addRow(t("tts_fish_model"), self._tts_fish_model)
+        devices = QComboBox()
+        devices.addItem(t("system_default"), None)
+        try:
+            for name in dict.fromkeys(audio_capture.list_output_devices()):
+                devices.addItem(name, name)
+        except OSError as exc:
+            log.warning("Unable to list WASAPI output devices: %s", exc)
+        selected = settings["tts_output_device"]
+        if selected and devices.findData(selected) < 0:
+            devices.addItem(t("tts_device_unavailable").format(name=selected), selected)
+        devices.setCurrentIndex(max(0, devices.findData(selected)))
+        devices.currentIndexChanged.connect(
+            lambda: self._set_tts_preference("tts_output_device", devices.currentData())
+        )
+        form.addRow(t("tts_output_device"), devices)
+
+        volume_row = QHBoxLayout()
+        volume = QSlider(Qt.Orientation.Horizontal)
+        volume.setRange(0, 200)
+        volume.setValue(round(settings["tts_volume"] * 100))
+        volume_label = QLabel(f"{volume.value()}%")
+        volume.valueChanged.connect(lambda value: volume_label.setText(f"{value}%"))
+        volume.valueChanged.connect(lambda value: self._set_tts_preference("tts_volume", value / 100))
+        volume_row.addWidget(volume, 1)
+        volume_row.addWidget(volume_label)
+        form.addRow(t("tts_volume"), volume_row)
+
+        speed = QDoubleSpinBox()
+        speed.setRange(0.7, 1.6)
+        speed.setSingleStep(0.05)
+        speed.setSuffix("×")
+        speed.setValue(settings["tts_speed"])
+        speed.valueChanged.connect(lambda value: self._set_tts_preference("tts_speed", value))
+        form.addRow(t("tts_speed"), speed)
+        policy = QComboBox()
+        for key in ("drop_oldest", "interrupt", "keep_all"):
+            policy.addItem(t(f"tts_policy_{key}"), key)
+        policy.setCurrentIndex(policy.findData(settings["tts_queue_policy"]))
+        policy.currentIndexChanged.connect(
+            lambda: self._set_tts_preference("tts_queue_policy", policy.currentData())
+        )
+        form.addRow(t("tts_queue_policy"), policy)
+        layout.addLayout(form)
+
+        group = QGroupBox(t("tts_profiles"))
+        group_layout = QVBoxLayout(group)
+        self._tts_list = QListWidget()
+        self._tts_list.itemDoubleClicked.connect(lambda item: self._activate_tts_profile(self._tts_list.row(item)))
+        self._refresh_tts_profiles()
+        group_layout.addWidget(self._tts_list)
+        buttons = QHBoxLayout()
+        for label, operation in (("btn_add", "add"), ("btn_edit", "edit"),
+                                 ("btn_duplicate", "copy"), ("btn_remove", "delete")):
+            button = QPushButton(t(label))
+            button.clicked.connect(lambda _checked, action=operation: self._edit_tts_profiles(action))
+            buttons.addWidget(button)
+            if operation == "delete":
+                self._tts_remove_button = button
+        self._tts_remove_button.setEnabled(len(settings["tts_profiles"]) > 1)
+        group_layout.addLayout(buttons)
+        layout.addWidget(group)
+
+        self._tts_test_button = QPushButton(t("tts_test"))
+        self._tts_test_button.clicked.connect(self._request_tts_test)
+        self._tts_status = QLabel()
+        self._tts_status.setWordWrap(True)
+        self._tts_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.tts_test_result.connect(self._show_tts_test_result, Qt.ConnectionType.QueuedConnection)
+        layout.addWidget(self._tts_test_button)
+        layout.addWidget(self._tts_status)
+        return widget
+
+    def _set_tts_preference(self, key, value):
+        self._current_settings[key] = value
+        self.tts_settings_changed.emit(self.get_settings())
+        if key == "tts_enabled":
+            _save_settings(self._current_settings)
+        else:
+            self._tts_save_timer.start()
+
+    def set_tts_enabled(self, enabled):
+        self._tts_enabled_check.setChecked(enabled)
+
+    def set_tts_voice(self, voice):
+        index = self._tts_voice.findData(voice)
+        if index >= 0:
+            self._tts_voice.setCurrentIndex(index)
+
+    def get_active_tts_profile(self):
+        return self._current_settings["tts_profiles"][self._current_settings["tts_active_profile"]]
+
+    def tts_voice_options(self):
+        profile = self.get_active_tts_profile()
+        custom = profile.get("voice_labels") or {}
+        names = dict(TTS_PROVIDER_REGISTRY[profile["provider"]].default_voices)
+        return [(voice, custom.get(voice) or t(names.get(voice, voice))) for voice in profile["voices"]]
+
+    def _refresh_tts_profiles(self, row=None):
+        settings = self._current_settings
+        active = settings["tts_active_profile"]
+        self._tts_list.clear()
+        for index, profile in enumerate(settings["tts_profiles"]):
+            provider = t(f"tts_provider_{profile['provider']}")
+            name = provider if profile["name"] == TTS_PROVIDER_REGISTRY[profile["provider"]].display_name else profile["name"]
+            item = QListWidgetItem(f"{name}\n{provider} · {profile['api_base']}")
+            if index == active:
+                item.setText(f"▶ {item.text()}")
+                font = item.font()
+                font.setBold(True)
+                item.setFont(font)
+            self._tts_list.addItem(item)
+        self._tts_list.setCurrentRow(active if row is None else row)
+        self._tts_voice.blockSignals(True)
+        self._tts_voice.clear()
+        for voice, name in self.tts_voice_options():
+            self._tts_voice.addItem(name, voice)
+        self._tts_voice.setCurrentIndex(self._tts_voice.findData(self.get_active_tts_profile()["voice"]))
+        self._tts_voice.blockSignals(False)
+        active_profile = self.get_active_tts_profile()
+        is_fish = active_profile["provider"] == "fish_audio"
+        if hasattr(self, "_tts_fetch_voices_btn"):
+            self._tts_fetch_voices_btn.setVisible(is_fish)
+        if hasattr(self, "_tts_fish_model"):
+            self._tts_form.setRowVisible(self._tts_fish_model, is_fish)
+            if is_fish:
+                self._tts_fish_model.blockSignals(True)
+                model_val = (active_profile.get("model") or "s3-pro").strip()
+                m_idx = self._tts_fish_model.findData(model_val)
+                if m_idx >= 0:
+                    self._tts_fish_model.setCurrentIndex(m_idx)
+                else:
+                    self._tts_fish_model.setCurrentText(model_val)
+                self._tts_fish_model.blockSignals(False)
+
+    def _on_tts_fish_model_changed(self):
+        profile = self.get_active_tts_profile()
+        if profile["provider"] != "fish_audio":
+            return
+        idx = self._tts_fish_model.currentIndex()
+        if idx >= 0 and self._tts_fish_model.currentText() == self._tts_fish_model.itemText(idx):
+            model_val = self._tts_fish_model.itemData(idx)
+        else:
+            model_val = self._tts_fish_model.currentText().strip()
+        model_val = (model_val or "s3-pro").strip()
+        if profile.get("model") == model_val:
+            return
+        profile["model"] = model_val
+        self._save_tts_profile_change()
+
+    def _fetch_active_tts_voices(self):
+        active_idx = self._current_settings["tts_active_profile"]
+        profile = dict(self.get_active_tts_profile())
+        if profile["provider"] != "fish_audio":
+            return
+        self._tts_fetch_voices_btn.setEnabled(False)
+        self._tts_status.setText(t("tts_fetch_voices_pending"))
+
+        def _worker():
+            try:
+                voices = fetch_fish_audio_voices(
+                    profile["api_base"],
+                    profile["api_key"],
+                    proxy=profile.get("proxy", "system"),
+                    timeout=profile.get("timeout", 15),
+                )
+                self._tts_voices_fetched.emit(active_idx, voices, "")
+            except Exception as exc:
+                self._tts_voices_fetched.emit(active_idx, None, str(exc))
+
+        threading.Thread(target=_worker, daemon=True, name="FishVoicesRefresh").start()
+
+    def _on_active_tts_voices_fetched(self, profile_idx, voices, error):
+        self._tts_fetch_voices_btn.setEnabled(True)
+        if error:
+            self._tts_status.setText(t("tts_fetch_voices_error").format(detail=error))
+            return
+        if not voices:
+            self._tts_status.setText(t("tts_fetch_voices_empty"))
+            return
+        profiles = self._current_settings["tts_profiles"]
+        if not (0 <= profile_idx < len(profiles)):
+            return
+        profile = profiles[profile_idx]
+        voice_ids = [vid for vid, _ in voices]
+        profile["voices"] = voice_ids
+        profile["voice_labels"] = {vid: title for vid, title in voices}
+        if profile.get("voice") not in voice_ids:
+            profile["voice"] = voice_ids[0]
+        self._refresh_tts_profiles()
+        self._save_tts_profile_change()
+        self._tts_status.setText(t("tts_fetch_voices_done").format(count=len(voices)))
+
+    def _activate_tts_profile(self, row):
+        if row == self._current_settings["tts_active_profile"]:
+            return
+        self._current_settings["tts_active_profile"] = row
+        self._refresh_tts_profiles()
+        self._save_tts_profile_change()
+
+    def _on_tts_voice_changed(self):
+        self.get_active_tts_profile()["voice"] = self._tts_voice.currentData()
+        self._save_tts_profile_change()
+
+    def _save_tts_profile_change(self):
+        self.tts_profile_changed.emit(self.get_settings())
+        self._tts_save_timer.start()
+
+    def _edit_tts_profiles(self, operation):
+        settings = self._current_settings
+        profiles = settings["tts_profiles"]
+        row = self._tts_list.currentRow()
+        if operation != "add" and row < 0:
+            return
+        if operation in ("add", "edit"):
+            dialog = TTSEditDialog(self, profiles[row] if operation == "edit" else None)
+            if not dialog.exec():
+                return
+            if operation == "add":
+                row = len(profiles)
+                profiles.append(dialog.get_data())
+            else:
+                profiles[row] = dialog.get_data()
+        elif operation == "copy":
+            profile = profiles[row]
+            row = len(profiles)
+            profiles.append({**profile, "name": t("tts_copy_name").format(name=profile["name"])})
+        elif len(profiles) > 1:
+            profiles.pop(row)
+            active = settings["tts_active_profile"]
+            settings["tts_active_profile"] = min(active - (row < active), len(profiles) - 1)
+            row = min(row, len(profiles) - 1)
+        self._tts_remove_button.setEnabled(len(profiles) > 1)
+        self._refresh_tts_profiles(row)
+        self._save_tts_profile_change()
+
+    def _request_tts_test(self):
+        self._tts_test_button.setEnabled(False)
+        self._tts_status.setText(t("tts_test_pending"))
+        self.tts_test_requested.emit()
+
+    def _show_tts_test_result(self, status, detail):
+        self._tts_test_button.setEnabled(True)
+        self._tts_status.setText(t(f"tts_test_{status}").format(detail=detail))
 
     # ── Style Tab ──
 
@@ -1132,7 +1522,7 @@ class ControlPanel(QWidget):
             self._sensevoice_pad_label.setVisible(show_funasr_pad)
             self._sensevoice_pad_seconds.setVisible(show_funasr_pad)
         if hasattr(self, "_remote_group"):
-            self._remote_group.setVisible(index == 3)
+            self._remote_group.setVisible(index == 4)
         # Resize window to fit content after whisper group visibility change
         QTimer.singleShot(0, self._fit_height)
 
@@ -1360,8 +1750,69 @@ class ControlPanel(QWidget):
         self._silence_duration.setEnabled(index == 1)
 
     def _on_vad_mode_changed(self, index):
-        modes = ["silero", "energy", "disabled"]
-        self._current_settings["vad_mode"] = modes[index]
+        modes = ["silero", "whisper-onnx", "energy", "disabled"]
+        mode = modes[index]
+        if (
+            getattr(self, "_ui_ready", False)
+            and mode == "whisper-onnx"
+            and not is_whisper_vad_cached()
+        ):
+            if not self._download_whisper_vad():
+                # Declined — put the combo back so the saved mode and the UI agree.
+                prev = self._current_settings.get("vad_mode", "silero")
+                prev_idx = modes.index(prev) if prev in modes else 0
+                self._vad_mode.blockSignals(True)
+                self._vad_mode.setCurrentIndex(prev_idx)
+                self._vad_mode.blockSignals(False)
+                self._update_vad_group_visibility(prev_idx)
+                return
+        self._current_settings["vad_mode"] = mode
+        self._update_vad_group_visibility(index)
+        QTimer.singleShot(0, self._fit_height)
+
+    def _download_whisper_vad(self) -> bool:
+        """Fetch the ONNX VAD weights. True when they are present afterwards."""
+        from dialogs import ModelDownloadDialog
+
+        missing = [
+            {
+                "name": WHISPER_VAD_DISPLAY,
+                "type": "whisper-vad",
+                "estimated_bytes": WHISPER_VAD_ESTIMATED_BYTES,
+            }
+        ]
+        dlg = ModelDownloadDialog(
+            missing,
+            hub="hf",
+            proxy=self._current_settings.get("download_proxy", "system"),
+            parent=self,
+        )
+        return dlg.exec() == dlg.DialogCode.Accepted
+
+    def _update_vad_group_visibility(self, index):
+        """Only the parameter group of the active VAD mode stays visible."""
+        if hasattr(self, "_silero_group"):
+            self._silero_group.setVisible(index == 0)
+        if hasattr(self, "_whisper_vad_group"):
+            self._whisper_vad_group.setVisible(index == 1)
+        if hasattr(self, "_energy_group"):
+            self._energy_group.setVisible(index == 2)
+
+    def _on_whisper_vad_threshold_changed(self, value):
+        val = value / 100.0
+        self._current_settings["whisper_vad_threshold"] = val
+        self._whisper_vad_threshold_label.setText(f"{value}%")
+        if not self._whisper_vad_threshold.isSliderDown():
+            self._auto_save()
+
+    def _on_whisper_vad_params_changed(self):
+        self._current_settings["whisper_vad_batch"] = int(
+            self._whisper_vad_batch.value()
+        )
+        self._current_settings["whisper_vad_energy_gate"] = round(
+            self._whisper_vad_energy_gate.value(), 4
+        )
+        self._auto_save()
 
     def _on_threshold_changed(self, value):
         val = value / 100.0
@@ -1410,6 +1861,37 @@ class ControlPanel(QWidget):
         self._apply_settings()
         _save_settings(self._current_settings)
 
+    def set_tab_status_provider(self, fn):
+        """提供 Edge 标签页音频连接状态查询函数，供状态标签轮询。"""
+        self._tab_status_provider = fn
+
+    def _update_tab_status(self):
+        if not hasattr(self, "_audio_source"):
+            return
+        if self._audio_source.currentIndex() != 1:
+            if self._tab_status_label.text():
+                self._tab_status_label.setText("")
+            return
+        status = None
+        if self._tab_status_provider:
+            try:
+                status = self._tab_status_provider()
+            except Exception:
+                status = None
+        if status is None:
+            self._tab_status_label.setText(t("tab_status_waiting"))
+            return
+        title = status.get("title") or ""
+        if status.get("connected"):
+            if title:
+                self._tab_status_label.setText(
+                    t("tab_status_connected").format(title=title)
+                )
+            else:
+                self._tab_status_label.setText(t("tab_status_connected_no_title"))
+        else:
+            self._tab_status_label.setText(t("tab_status_waiting"))
+
     def _on_prompt_preset_changed(self, index):
         from translator import DEFAULT_PROMPT, PROMPT_PRESETS
         key = self._prompt_preset.itemData(index)
@@ -1445,7 +1927,8 @@ class ControlPanel(QWidget):
             0: "whisper",
             1: "funasr",
             2: "anime-whisper",
-            3: "remote-whisper",
+            3: "kotoba-whisper",
+            4: "remote-whisper",
         }
         self._current_settings["asr_engine"] = engine_map.get(
             self._asr_engine.currentIndex(), "whisper"
@@ -1458,6 +1941,18 @@ class ControlPanel(QWidget):
         self._current_settings["whisper_model_size"] = (
             self._selected_whisper_model()
         )
+        if hasattr(self, "_whisper_vad_threshold"):
+            # The sliders only write on change, so back-fill here as well; a mode
+            # that was never touched must still round-trip through the settings file.
+            self._current_settings["whisper_vad_threshold"] = round(
+                self._whisper_vad_threshold.value() / 100.0, 2
+            )
+            self._current_settings["whisper_vad_batch"] = int(
+                self._whisper_vad_batch.value()
+            )
+            self._current_settings["whisper_vad_energy_gate"] = round(
+                self._whisper_vad_energy_gate.value(), 4
+            )
         dev_text = self._asr_device.currentText()
         self._current_settings["asr_device"] = dev_text.split(" (")[0]
         audio_idx = self._audio_device.currentIndex()
@@ -1467,6 +1962,10 @@ class ControlPanel(QWidget):
             self._current_settings["audio_device"] = None
         else:
             self._current_settings["audio_device"] = self._audio_device.currentText()
+        if hasattr(self, "_audio_source"):
+            self._current_settings["audio_source"] = (
+                "edge_tab" if self._audio_source.currentIndex() == 1 else "system"
+            )
         mic_idx = self._mic_device.currentIndex()
         if mic_idx == 0:
             self._current_settings["mic_device"] = None
@@ -1498,7 +1997,7 @@ class ControlPanel(QWidget):
         safe = {
             k: v
             for k, v in self._current_settings.items()
-            if k not in ("models", "system_prompt")
+            if k not in ("models", "system_prompt", "tts_profiles")
         }
         log.info(f"Settings applied: {safe}")
         self.settings_changed.emit(dict(self._current_settings))

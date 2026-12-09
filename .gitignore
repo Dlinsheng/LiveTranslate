@@ -11,6 +11,7 @@ logs/
 docs/
 transcripts/
 user_settings.json
+user_settings.json.*
 
 # IDE
 .vscode/
@@ -28,3 +29,7 @@ dist/
 build/
 release/
 *.egg-info/
+app_capture_helper.obj
+
+# build artifacts
+*.obj

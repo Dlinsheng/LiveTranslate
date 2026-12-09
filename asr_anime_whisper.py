@@ -77,6 +77,8 @@ class AnimeWhisperEngine:
         import torch
 
         # anime-whisper README: disable initial_prompt, suppress repetitions
+        # transformers 5.x 已用 token 级拼接替代前文条件（无漂移），
+        # 无需传入 condition_on_previous_text
         with torch.inference_mode():
             result = self._pipe(
                 audio,
