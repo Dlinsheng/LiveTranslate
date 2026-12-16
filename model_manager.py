@@ -65,6 +65,8 @@ def _proxy_env(proxy: str):
 APP_DIR = Path(__file__).parent
 MODELS_DIR = APP_DIR / "models"
 
+_SILERO_CHECKPOINT = Path("snakers4_silero-vad_v6.2.1_jit/silero_vad.jit")
+
 ASR_MODEL_IDS = {
     "sensevoice": "iic/SenseVoiceSmall",
     "funasr-nano": "FunAudioLLM/Fun-ASR-Nano-2512",
@@ -342,11 +344,23 @@ def _has_silero_pkg() -> bool:
     return importlib.util.find_spec("silero_vad") is not None
 
 
+def _cached_silero_jit(hub_dir: Path) -> Path | None:
+    repo = hub_dir / "snakers4_silero-vad_master"
+    for path in (
+        repo / "src/silero_vad/data/silero_vad.jit",
+        repo / "files/silero_vad.jit",  # Older offline Hub checkouts.
+        hub_dir / _SILERO_CHECKPOINT,
+    ):
+        if path.is_file():
+            return path
+    return None
+
+
 def is_silero_cached() -> bool:
     if _has_silero_pkg():
         return True
     torch_hub = MODELS_DIR / "torch" / "hub"
-    return any(torch_hub.glob("snakers4_silero-vad*")) if torch_hub.exists() else False
+    return _cached_silero_jit(torch_hub) is not None
 
 
 def _ms_model_path(org, name):
@@ -555,26 +569,46 @@ def get_local_model_path(engine_type, hub="ms", funasr_model: str | None = None)
         return _try_hf() or _try_ms()
 
 
+def load_silero_model():
+    from importlib.resources import files
+
+    import torch
+
+    if _has_silero_pkg():
+        model_file = files("silero_vad.data").joinpath("silero_vad.jit")
+    else:
+        hub_dir = Path(torch.hub.get_dir())
+        model_file = _cached_silero_jit(hub_dir)
+        if model_file is None:
+            model_file = hub_dir / _SILERO_CHECKPOINT
+            model_file.parent.mkdir(parents=True, exist_ok=True)
+            torch.hub.download_url_to_file(
+                "https://raw.githubusercontent.com/snakers4/silero-vad/"
+                "v6.2.1/src/silero_vad/data/silero_vad.jit",
+                str(model_file),
+                hash_prefix="e1122837f4154c511485fe0b9c64455f7b929c96fbb8d79fbdb336383ebd3720",
+            )
+
+    # Windows TorchScript uses narrow fopen for filenames. Python opens the
+    # resource with Unicode support and TorchScript deserializes its contents.
+    with model_file.open("rb") as stream:
+        model = torch.jit.load(stream, map_location=torch.device("cpu"))
+    return model.eval()
+
+
 def download_silero(proxy: str = "system"):
     if _has_silero_pkg():
         log.info("Silero VAD bundled by silero-vad package, no download needed")
         return
-    import torch
-
     log.info("Downloading Silero VAD...")
     with _proxy_env(proxy):
         try:
-            model, _ = torch.hub.load(
-                repo_or_dir="snakers4/silero-vad:master",
-                model="silero_vad",
-                trust_repo=True,
-            )
+            load_silero_model()
         except Exception as exc:
             if "CERTIFICATE_VERIFY" not in str(exc):
                 raise
             log.warning("SSL strict verification failed, retrying with relaxed flags")
-            model, _ = _load_silero_relaxed_ssl()
-    del model
+            _load_silero_relaxed_ssl()
     log.info("Silero VAD downloaded")
 
 
@@ -582,8 +616,6 @@ def _load_silero_relaxed_ssl():
     # Python 3.13 enables VERIFY_X509_STRICT by default, rejecting certificates
     # without an Authority Key Identifier (common behind SSL-inspecting proxies).
     import ssl
-
-    import torch
 
     strict = getattr(ssl, "VERIFY_X509_STRICT", 0)
     original = ssl._create_default_https_context
@@ -595,12 +627,7 @@ def _load_silero_relaxed_ssl():
 
     ssl._create_default_https_context = relaxed_context
     try:
-        return torch.hub.load(
-            repo_or_dir="snakers4/silero-vad:master",
-            model="silero_vad",
-            trust_repo=True,
-            force_reload=True,
-        )
+        return load_silero_model()
     finally:
         ssl._create_default_https_context = original
 

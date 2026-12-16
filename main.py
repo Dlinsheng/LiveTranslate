@@ -9,7 +9,8 @@ import logging
 import threading
 import queue
 import gc
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from openai import APIError
 
 # Whisper 在纯静音/音乐段上会「幻听」出的固定短语。整段输出恰好是其中之一时才判噪声；
 # 不要用「长度短」当判据——短≠噪声，音声里大量真台词本身就是「ん…」「ちゅっ…」这种长度。
@@ -564,7 +565,7 @@ class LiveTranslateApp(QObject):
         timeout = 10
         if self._panel:
             timeout = self._panel.get_settings().get("timeout", 10)
-        self._translator = Translator(
+        translator = Translator(
             api_base=model_config["api_base"],
             api_key=model_config["api_key"],
             model=model_config["model"],
@@ -585,7 +586,9 @@ class LiveTranslateApp(QObject):
         context_turns = model_config.get(
             "context_turns", self._config["translation"].get("context_window", 0)
         )
-        self._translator.set_context_turns(context_turns)
+        translator.set_context_turns(context_turns)
+        self._translator.cancel_local_requests()
+        self._translator = translator
         self._input_price = model_config.get("input_price", 0)
         self._output_price = model_config.get("output_price", 0)
         self._apply_tts_profile()
@@ -1175,13 +1178,14 @@ class LiveTranslateApp(QObject):
         try:
             tl_start = time.perf_counter()
             translated = None
-            for partial in self._translator.translate_iter(text, source_lang):
+            translator = self._translator
+            for partial in translator.translate_iter(text, source_lang):
                 translated = partial
                 if self._overlay:
                     self._overlay.update_streaming(msg_id, partial)
             tl_ms = (time.perf_counter() - tl_start) * 1000
             self._translate_count += 1
-            pt, ct = self._translator.last_usage
+            pt, ct = translator.last_usage
             self._total_prompt_tokens += pt
             self._total_completion_tokens += ct
             cost = self._compute_cost()
@@ -1201,6 +1205,8 @@ class LiveTranslateApp(QObject):
                 )
             if translated:
                 self._publish_translated_text(msg_id, text, source_lang, translated, extra_langs)
+        except CancelledError:
+            self._transcript.finalize_no_translation(msg_id)
         except RepetitionError:
             log.warning("Repetition loop detected, model may not support structured output well")
             self._transcript.finalize_no_translation(msg_id)
@@ -1209,10 +1215,7 @@ class LiveTranslateApp(QObject):
                     msg_id, f"[{t('error_repetition')}]", 0
                 )
         except Exception as e:
-            import openai
-            if isinstance(e, (openai.APIConnectionError, openai.APITimeoutError,
-                              openai.AuthenticationError, openai.APIStatusError,
-                              TimeoutError, ConnectionError)):
+            if isinstance(e, (APIError, TimeoutError, ConnectionError)):
                 log.warning(f"Translate error: {e}")
             else:
                 log.error(f"Translate error: {e}", exc_info=True)
@@ -1274,11 +1277,10 @@ class LiveTranslateApp(QObject):
                 lang, result = future.result()
                 tl_dict[lang] = result
                 log.info(f"Extra translate [{lang}]: {result}")
+            except CancelledError:
+                continue
             except Exception as e:
-                import openai
-                if isinstance(e, (openai.APIConnectionError, openai.APITimeoutError,
-                                  openai.AuthenticationError, openai.APIStatusError,
-                                  TimeoutError, ConnectionError)):
+                if isinstance(e, (APIError, TimeoutError, ConnectionError)):
                     log.warning(f"Extra translate error: {e}")
                 else:
                     log.error(f"Extra translate error: {e}", exc_info=True)
@@ -1294,6 +1296,7 @@ class LiveTranslateApp(QObject):
         if self._running:
             return
         if self._stopped:
+            self._translator.resume_local_requests()
             self._tts = TTSManager()
             self._apply_tts_profile()
             self._extra_tl_executor = ThreadPoolExecutor(max_workers=8)
@@ -1331,6 +1334,7 @@ class LiveTranslateApp(QObject):
             return
         self._stopped = True
         self._running = False
+        self._translator.cancel_local_requests()
         self._sync_tts_capture()
         self._tts.stop()
         self._audio.stop()

@@ -1,10 +1,14 @@
 import json
 import logging
+import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import CancelledError
+from contextlib import closing, contextmanager
+from urllib.parse import urlsplit
 
 import httpx
-from openai import OpenAI
+from openai import APIError, APIStatusError, OpenAI
 
 log = logging.getLogger("LiveTranslate.TL")
 
@@ -12,6 +16,28 @@ log = logging.getLogger("LiveTranslate.TL")
 _STREAM_YIELD_INTERVAL = 0.03
 # 最近翻译结果缓存条数：ASMR/直播中重复语句很常见，命中缓存直接 0ms 返回
 _RECENT_CACHE_SIZE = 64
+
+_LOCAL_LOCKS = {}
+_LOCAL_LOCKS_GUARD = threading.Lock()
+
+
+def local_inference_lock(api_base):
+    url = urlsplit(str(api_base))
+    if url.hostname not in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}:
+        return None
+    # The same listener may be addressed through several aliases or API paths.
+    port = url.port or (443 if url.scheme == "https" else 80)
+    with _LOCAL_LOCKS_GUARD:
+        if port not in _LOCAL_LOCKS:
+            _LOCAL_LOCKS[port] = threading.Lock()
+        return _LOCAL_LOCKS[port]
+
+
+def _context_exceeded(error):
+    message = f"{error.code or ''} {error}".lower().replace("_", " ")
+    return any(marker in message for marker in (
+        "context size", "context length", "maximum context", "context window", "n ctx",
+    ))
 
 LANGUAGE_DISPLAY = {
     "en": "English",
@@ -207,6 +233,8 @@ class Translator:
     ):
         self._client = make_openai_client(api_base, api_key, proxy, timeout=timeout)
         self._api_base = api_base or ""
+        self._local_lock = local_inference_lock(api_base)
+        self._cancelled = threading.Event()
         self._no_system_role = no_system_role
         if thinking_style is None:
             # Legacy configs only carry the no_think bool
@@ -238,20 +266,18 @@ class Translator:
         self._system_prompt_template = system_prompt or DEFAULT_PROMPT
         self._context_turns = 0
         self._history = []  # list of (source_text, translated_text)
-        self._last_prompt_tokens = 0
-        self._last_completion_tokens = 0
-        self._last_ttft_ms = 0.0
+        self._metrics = threading.local()
         self._recent_cache = OrderedDict()  # (source_lang, text) -> translation
 
     @property
     def last_usage(self):
-        """(prompt_tokens, completion_tokens) from last translate call."""
-        return self._last_prompt_tokens, self._last_completion_tokens
+        """(prompt_tokens, completion_tokens) for this worker's last translation."""
+        return getattr(self._metrics, "usage", (0, 0))
 
     @property
     def last_ttft_ms(self):
         """首 token 延迟（毫秒），用于性能对比。"""
-        return self._last_ttft_ms
+        return getattr(self._metrics, "ttft_ms", 0.0)
 
     def set_target_language(self, target_language: str):
         self._target_language = target_language
@@ -268,11 +294,10 @@ class Translator:
     def clear_history(self):
         self._history.clear()
 
-    def _format_context(self) -> str:
-        if self._context_turns <= 0 or not self._history:
-            return ""
+    @staticmethod
+    def _format_context(history) -> str:
         lines = []
-        for src, tgt in self._history[-self._context_turns:]:
+        for src, tgt in history:
             lines.append(f"Source: {src}")
             lines.append(f"Translation: {tgt}")
             lines.append("")
@@ -283,6 +308,8 @@ class Translator:
         t = Translator.__new__(Translator)
         t._client = self._client
         t._api_base = self._api_base
+        t._local_lock = self._local_lock
+        t._cancelled = self._cancelled
         t._no_system_role = self._no_system_role
         t._thinking_style = self._thinking_style
         t._json_response = self._json_response
@@ -297,9 +324,7 @@ class Translator:
         t._system_prompt_template = self._system_prompt_template
         t._context_turns = 0
         t._history = []
-        t._last_prompt_tokens = 0
-        t._last_completion_tokens = 0
-        t._last_ttft_ms = 0.0
+        t._metrics = threading.local()
         t._recent_cache = OrderedDict()
         return t
 
@@ -313,14 +338,14 @@ class Translator:
         while len(self._recent_cache) > _RECENT_CACHE_SIZE:
             self._recent_cache.popitem(last=False)
 
-    def _build_system_prompt(self, source_lang):
+    def _build_system_prompt(self, source_lang, history):
         src = LANGUAGE_DISPLAY.get(source_lang, source_lang)
         tgt = LANGUAGE_DISPLAY.get(self._target_language, self._target_language)
         try:
             prompt = self._system_prompt_template.format(
                 source_lang=src,
                 target_lang=tgt,
-                context=self._format_context(),
+                context=self._format_context(history),
             )
         except (KeyError, IndexError, ValueError) as e:
             log.warning(f"Bad prompt template, falling back to default: {e}")
@@ -329,18 +354,14 @@ class Translator:
             prompt += '\nRespond in JSON format: {"t": "translated text"}'
         return prompt
 
-    def _build_messages(self, system_prompt, text):
+    def _build_messages(self, system_prompt, text, history):
         if self._no_system_role:
             msgs = [{"role": "user", "content": f"{system_prompt}\n{text}"}]
         else:
             msgs = [{"role": "system", "content": system_prompt}]
             # Append recent history as context
-            if (
-                self._context_turns > 0
-                and self._history
-                and "{context}" not in self._system_prompt_template
-            ):
-                for src, tgt in self._history[-self._context_turns:]:
+            if "{context}" not in self._system_prompt_template:
+                for src, tgt in history:
                     msgs.append({"role": "user", "content": src})
                     msgs.append({"role": "assistant", "content": tgt})
             msgs.append({"role": "user", "content": text})
@@ -353,10 +374,10 @@ class Translator:
             if len(self._history) > max_keep:
                 self._history = self._history[-self._context_turns:]
 
-    def _build_request_kwargs(self, system_prompt, text, stream=False):
+    def _build_request_kwargs(self, system_prompt, text, history=()):
         kwargs = dict(
             model=self._model,
-            messages=self._build_messages(system_prompt, text),
+            messages=self._build_messages(system_prompt, text, history),
             max_tokens=self._max_tokens,
             temperature=self._temperature,
         )
@@ -382,115 +403,131 @@ class Translator:
                     },
                 },
             }
-        if stream:
-            kwargs["stream"] = True
         return kwargs
 
+    def cancel_local_requests(self):
+        self._cancelled.set()
+
+    def resume_local_requests(self):
+        # stop() has joined the workers. Old clones stay cancelled.
+        self._cancelled = threading.Event()
+
+    @contextmanager
+    def _inference_slot(self):
+        if self._local_lock is None:
+            yield
+            return
+        self._check_cancelled()
+        while not self._local_lock.acquire(timeout=0.1):
+            self._check_cancelled()
+        try:
+            self._check_cancelled()
+            yield
+        finally:
+            self._local_lock.release()
+
     def translate(self, text: str, source_language: str = "en"):
-        cached = self._cache_get(source_language, text)
-        if cached is not None:
-            self._last_prompt_tokens = 0
-            self._last_completion_tokens = 0
-            self._last_ttft_ms = 0.0
-            log.debug("Translation cache hit")
-            return cached
-        system_prompt = self._build_system_prompt(source_language)
-        if self._streaming:
-            result = self._translate_streaming(system_prompt, text)
-        else:
-            result = self._translate_sync(system_prompt, text)
-        if self._check_repetition(result):
-            raise RepetitionError(result)
-        self._append_history(text, result)
-        self._cache_put(source_language, text, result)
-        return result
+        # With partial updates disabled, the only yield is the final result.
+        with closing(self._translate(text, source_language, partials=False)) as results:
+            return next(results)
 
     def translate_iter(self, text: str, source_language: str = "en"):
-        """Generator that yields accumulated partial text, then final result.
+        """Yield accumulated partial subtitles followed by the complete translation."""
+        yield from self._translate(text, source_language, partials=True)
 
-        Non-streaming or json_response mode: yields once with the final result.
-        Streaming mode: yields partial accumulated text as chunks arrive
-        (throttled to ~30ms so the UI is not repainted per token).
-        The final yielded value is always the complete translation.
-        Caller should use the last yielded value as the final result.
-        """
+    def _translate(self, text, source_language, partials):
+        self._metrics.usage = (0, 0)
+        self._metrics.ttft_ms = 0.0
         cached = self._cache_get(source_language, text)
         if cached is not None:
-            self._last_prompt_tokens = 0
-            self._last_completion_tokens = 0
-            self._last_ttft_ms = 0.0
+            self._check_cancelled()
             log.debug("Translation cache hit")
             yield cached
             return
+        with self._inference_slot():
+            # Another worker may have filled this entry while we waited.
+            cached = self._cache_get(source_language, text)
+            if cached is not None:
+                result = cached
+            else:
+                result = yield from self._request_translation(text, source_language, partials)
+                if (self._streaming or not partials) and self._check_repetition(result):
+                    raise RepetitionError(result)
+                self._append_history(text, result)
+                self._cache_put(source_language, text, result)
+        # A consumer can keep the generator at its final yield indefinitely.
+        yield result
 
-        self._last_ttft_ms = 0.0
-        t_start = time.perf_counter()
-        system_prompt = self._build_system_prompt(source_language)
-        if not self._streaming:
-            result = self._translate_sync(system_prompt, text)
-            self._append_history(text, result)
-            self._cache_put(source_language, text, result)
-            yield result
-            return
-
-        # Streaming path
-        self._last_prompt_tokens = 0
-        self._last_completion_tokens = 0
-        base_kwargs = self._build_request_kwargs(system_prompt, text, stream=True)
-        try:
-            stream = self._client.chat.completions.create(
-                **base_kwargs,
-                stream_options={"include_usage": True},
-            )
-        except Exception:
-            stream = self._client.chat.completions.create(**base_kwargs)
-
-        deadline = time.monotonic() + self._timeout
-        chunks = []
-        last_yield = 0.0
-        ttft_logged = False
-        for chunk in stream:
-            if time.monotonic() > deadline:
-                stream.close()
-                raise TimeoutError(
-                    f"Translation exceeded {self._timeout}s total timeout"
-                )
-            if hasattr(chunk, "usage") and chunk.usage:
-                self._last_prompt_tokens = chunk.usage.prompt_tokens or 0
-                self._last_completion_tokens = chunk.usage.completion_tokens or 0
-            if chunk.choices:
-                delta = chunk.choices[0].delta
-                if delta.content:
-                    if not ttft_logged:
-                        self._last_ttft_ms = (time.perf_counter() - t_start) * 1000
-                        ttft_logged = True
-                        log.debug(
-                            f"TTFT {self._last_ttft_ms:.0f}ms "
-                            f"(prompt tokens pending)"
-                        )
-                    chunks.append(delta.content)
-                    if not self._json_response:
+    def _request_translation(self, text, source_language, partials):
+        history = self._history[-self._context_turns:] if self._context_turns > 0 else []
+        displayed = False
+        while True:
+            prompt = self._build_system_prompt(source_language, history)
+            kwargs = self._build_request_kwargs(prompt, text, history=history)
+            try:
+                if not self._streaming:
+                    return self._translate_sync(kwargs)
+                chunks = []
+                last_yield = 0.0
+                with closing(self._stream_tokens(kwargs)) as tokens:
+                    for token in tokens:
+                        chunks.append(token)
                         now = time.perf_counter()
-                        if now - last_yield >= _STREAM_YIELD_INTERVAL:
+                        if partials and not self._json_response and now - last_yield >= _STREAM_YIELD_INTERVAL:
+                            displayed = True
                             last_yield = now
                             yield "".join(chunks)
-        result = "".join(chunks).strip()
-        if self._json_response:
-            result = self._extract_json_translation(result)
-        self._warn_if_thinking_burned(result)
-        if not result and self._last_completion_tokens > 0:
-            # 流式响应中思维链占满预算导致正文为空 → 同步双倍预算重试，保证字幕不丢
-            log.warning(
-                f"Streaming translation empty after "
-                f"{self._last_completion_tokens} completion tokens; "
-                f"retrying with larger budget"
-            )
-            result = self._translate_sync(system_prompt, text)
-        if self._check_repetition(result):
-            raise RepetitionError(result)
-        self._append_history(text, result)
-        self._cache_put(source_language, text, result)
-        yield result
+                result = "".join(chunks).strip()
+                if self._json_response:
+                    result = self._extract_json_translation(result)
+                self._warn_if_thinking_burned(result)
+                if partials and not result and self.last_usage[1] > 0:
+                    return self._translate_sync(kwargs)
+                return result if partials else self._postprocess_zh(result)
+            except APIError as error:
+                if displayed or not history or not _context_exceeded(error):
+                    raise
+                # Some templates (e.g. no_system_role) omit history altogether.
+                plain_prompt = self._build_system_prompt(source_language, ())
+                if kwargs["messages"] == self._build_messages(plain_prompt, text, ()):
+                    raise
+                log.warning("Translation exceeded context limit; retrying without conversation history")
+                self.clear_history()
+                history = []
+                self._metrics.usage = (0, 0)
+                self._metrics.ttft_ms = 0.0
+
+    def _check_cancelled(self):
+        if self._local_lock is not None and self._cancelled.is_set():
+            raise CancelledError()
+
+    def _stream_tokens(self, kwargs):
+        self._check_cancelled()
+        start = time.perf_counter()
+        with closing(self._open_stream(kwargs)) as stream:
+            for chunk in stream:
+                self._check_cancelled()
+                now = time.perf_counter()
+                if now - start > self._timeout:
+                    raise TimeoutError(f"Translation exceeded {self._timeout}s total timeout")
+                if chunk.usage:
+                    self._metrics.usage = (chunk.usage.prompt_tokens or 0,
+                                           chunk.usage.completion_tokens or 0)
+                if chunk.choices and chunk.choices[0].delta.content:
+                    if not self.last_ttft_ms:
+                        self._metrics.ttft_ms = (now - start) * 1000
+                        log.debug("TTFT %.0fms (prompt tokens pending)", self.last_ttft_ms)
+                    yield chunk.choices[0].delta.content
+
+    def _open_stream(self, kwargs):
+        create = self._client.chat.completions.create
+        try:
+            return create(**kwargs, stream=True, stream_options={"include_usage": True})
+        except APIStatusError as error:
+            # Some OpenAI-compatible servers reject the optional usage parameter.
+            if error.status_code not in (400, 422) or _context_exceeded(error):
+                raise
+            return create(**kwargs, stream=True)
 
     def _extract_json_translation(self, raw: str) -> str:
         """Extract translation from JSON response, fallback to raw text."""
@@ -524,9 +561,9 @@ class Translator:
 
     def _warn_if_thinking_burned(self, result: str):
         """Diagnose empty completions caused by an unclosed thinking mode."""
-        if not result and self._last_completion_tokens > 0:
+        if not result and self.last_usage[1] > 0:
             log.warning(
-                f"Empty translation but {self._last_completion_tokens} completion "
+                f"Empty translation but {self.last_usage[1]} completion "
                 "tokens were used - the model likely spent the whole max_tokens "
                 "budget on reasoning; pick the correct thinking style for this "
                 f"provider in the model edit dialog (current: {self._thinking_style})"
@@ -542,66 +579,24 @@ class Translator:
                 return True
         return False
 
-    def _translate_sync(self, system_prompt, text, _allow_retry=True):
-        kwargs = self._build_request_kwargs(system_prompt, text, stream=False)
-        resp = self._client.chat.completions.create(**kwargs)
-        self._last_prompt_tokens = 0
-        self._last_completion_tokens = 0
-        if resp.usage:
-            self._last_prompt_tokens = resp.usage.prompt_tokens or 0
-            self._last_completion_tokens = resp.usage.completion_tokens or 0
-        result = (resp.choices[0].message.content or "").strip()
-        if self._json_response:
-            result = self._extract_json_translation(result)
-        self._warn_if_thinking_burned(result)
-        if (
-            _allow_retry
-            and not result
-            and self._last_completion_tokens > 0
-        ):
-            # 思维链模型可能把全部预算耗在思考上导致正文为空
-            # （finish_reason=length）；用双倍预算同步重试一次，保证字幕不丢。
-            log.warning(
-                f"Translation empty after {self._last_completion_tokens} completion "
-                f"tokens (likely thinking overflow); retrying with larger budget"
-            )
-            saved = self._max_tokens
-            try:
-                self._max_tokens = min(max(int(saved * 2), 1024), 4096)
-                return self._translate_sync(system_prompt, text, _allow_retry=False)
-            finally:
-                self._max_tokens = saved
-        return self._postprocess_zh(result)
-
-    def _translate_streaming(self, system_prompt, text):
-        self._last_prompt_tokens = 0
-        self._last_completion_tokens = 0
-        base_kwargs = self._build_request_kwargs(system_prompt, text, stream=True)
-        try:
-            stream = self._client.chat.completions.create(
-                **base_kwargs,
-                stream_options={"include_usage": True},
-            )
-        except Exception:
-            stream = self._client.chat.completions.create(**base_kwargs)
-
-        deadline = time.monotonic() + self._timeout
-        chunks = []
-        for chunk in stream:
-            if time.monotonic() > deadline:
-                stream.close()
-                raise TimeoutError(
-                    f"Translation exceeded {self._timeout}s total timeout"
-                )
-            if hasattr(chunk, "usage") and chunk.usage:
-                self._last_prompt_tokens = chunk.usage.prompt_tokens or 0
-                self._last_completion_tokens = chunk.usage.completion_tokens or 0
-            if chunk.choices:
-                delta = chunk.choices[0].delta
-                if delta.content:
-                    chunks.append(delta.content)
-        result = "".join(chunks).strip()
-        if self._json_response:
-            result = self._extract_json_translation(result)
-        self._warn_if_thinking_burned(result)
-        return self._postprocess_zh(result)
+    def _translate_sync(self, kwargs):
+        for attempt in range(2):
+            self._check_cancelled()
+            resp = self._client.chat.completions.create(**kwargs)
+            self._check_cancelled()
+            usage = resp.usage
+            self._metrics.usage = ((usage.prompt_tokens or 0, usage.completion_tokens or 0)
+                                   if usage else (0, 0))
+            result = (resp.choices[0].message.content or "").strip()
+            if self._json_response:
+                result = self._extract_json_translation(result)
+            self._warn_if_thinking_burned(result)
+            if result or not self.last_usage[1] or attempt:
+                return self._postprocess_zh(result)
+            # Without a reported context capacity, only the original local budget
+            # is known to fit. Cloud retries retain the existing larger allowance.
+            budget = kwargs["max_tokens"]
+            if self._local_lock is None and "max_tokens" not in self._overrides:
+                budget = min(max(int(budget * 2), 1024), 4096)
+            kwargs = {**kwargs, "max_tokens": budget}
+            log.warning("Retrying empty translation with max_tokens=%s", budget)

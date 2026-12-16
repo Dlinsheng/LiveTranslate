@@ -2,8 +2,9 @@ import statistics
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 
-from translator import make_openai_client
+from translator import local_inference_lock, make_openai_client
 
 BENCH_SENTENCES = {
     "ja": [
@@ -72,6 +73,7 @@ def run_benchmark(models, source_lang, target_lang, timeout_s, prompt, result_ca
                 proxy=m.get("proxy", "none"),
                 timeout=timeout_s,
             )
+            inference_lock = local_inference_lock(m["api_base"]) or nullcontext()
             ttfts = []
             totals = []
 
@@ -83,38 +85,39 @@ def run_benchmark(models, source_lang, target_lang, timeout_s, prompt, result_ca
                         {"role": "system", "content": prompt},
                         {"role": "user", "content": text},
                     ]
-                try:
-                    t0 = time.perf_counter()
-                    stream = client.chat.completions.create(
-                        model=m["model"],
-                        messages=messages,
-                        max_tokens=256,
-                        temperature=0.3,
-                        stream=True,
-                    )
-                    ttft = None
-                    chunks = []
-                    for chunk in stream:
-                        if ttft is None:
-                            ttft = (time.perf_counter() - t0) * 1000
-                        delta = chunk.choices[0].delta
-                        if delta.content:
-                            chunks.append(delta.content)
-                    total_ms = (time.perf_counter() - t0) * 1000
-                    result_text = "".join(chunks).strip()
-                    ttft = ttft or total_ms
-                except Exception:
-                    t0 = time.perf_counter()
-                    resp = client.chat.completions.create(
-                        model=m["model"],
-                        messages=messages,
-                        max_tokens=256,
-                        temperature=0.3,
-                        stream=False,
-                    )
-                    total_ms = (time.perf_counter() - t0) * 1000
-                    ttft = total_ms
-                    result_text = resp.choices[0].message.content.strip()
+                with inference_lock:
+                    try:
+                        t0 = time.perf_counter()
+                        with client.chat.completions.create(
+                            model=m["model"],
+                            messages=messages,
+                            max_tokens=256,
+                            temperature=0.3,
+                            stream=True,
+                        ) as stream:
+                            ttft = None
+                            chunks = []
+                            for chunk in stream:
+                                if ttft is None:
+                                    ttft = (time.perf_counter() - t0) * 1000
+                                delta = chunk.choices[0].delta
+                                if delta.content:
+                                    chunks.append(delta.content)
+                        total_ms = (time.perf_counter() - t0) * 1000
+                        result_text = "".join(chunks).strip()
+                        ttft = ttft or total_ms
+                    except Exception:
+                        t0 = time.perf_counter()
+                        resp = client.chat.completions.create(
+                            model=m["model"],
+                            messages=messages,
+                            max_tokens=256,
+                            temperature=0.3,
+                            stream=False,
+                        )
+                        total_ms = (time.perf_counter() - t0) * 1000
+                        ttft = total_ms
+                        result_text = resp.choices[0].message.content.strip()
 
                 ttfts.append(ttft)
                 totals.append(total_ms)

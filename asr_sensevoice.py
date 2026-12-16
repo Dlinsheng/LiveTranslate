@@ -2,9 +2,13 @@ import logging
 import os
 import re
 from contextlib import nullcontext
+from pathlib import Path
 
 import numpy as np
+import sentencepiece
 import torch
+from funasr.register import tables
+from funasr.tokenizer.sentencepiece_tokenizer import SentencepiecesTokenizer
 
 log = logging.getLogger("LiveTranslate.SenseVoice")
 
@@ -20,6 +24,16 @@ LANG_MAP = {
     "<|ko|>": "ko",
     "<|yue|>": "yue",
 }
+
+
+@tables.register("tokenizer_classes", "LiveTranslateSentencepiecesTokenizer")
+class LiveTranslateSentencepiecesTokenizer(SentencepiecesTokenizer):
+    def _build_sentence_piece_processor(self):
+        if self.sp is None:
+            # SentencePiece's filename API uses narrow fopen on Windows.
+            self.sp = sentencepiece.SentencePieceProcessor(
+                model_proto=Path(self.bpemodel).read_bytes()
+            )
 
 
 class SenseVoiceEngine:
@@ -44,6 +58,8 @@ class SenseVoiceEngine:
             "hub": hub,
             "disable_update": True,
         }
+        if local or model_name is None or model_name == asr_model_id("sensevoice", hub):
+            model_kwargs["tokenizer"] = LiveTranslateSentencepiecesTokenizer.__name__
         if self._use_fp16:
             model_kwargs["fp16"] = True
         self._model = AutoModel(**model_kwargs)

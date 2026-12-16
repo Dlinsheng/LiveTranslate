@@ -6,6 +6,8 @@ import threading
 import numpy as np
 import torch
 
+from model_manager import load_silero_model
+
 torch.set_num_threads(1)
 
 log = logging.getLogger("LiveTranslate.VAD")
@@ -30,21 +32,7 @@ class VADProcessor:
         self._chunk_duration = chunk_duration
         self.mode = "silero"  # "silero", "energy", "disabled", "whisper-onnx"
 
-        # Silero v5 ships its model inside the `silero-vad` PyPI package, so load
-        # it from there (zero network). Only fall back to the torch.hub cache
-        # (pinned branch -> offline when already cached) if the package is
-        # missing, since torch.hub otherwise probes/downloads from GitHub.
-        try:
-            from silero_vad import load_silero_vad
-        except ImportError:
-            self._model, _ = torch.hub.load(
-                repo_or_dir="snakers4/silero-vad:master",
-                model="silero_vad",
-                trust_repo=True,
-            )
-        else:
-            self._model = load_silero_vad()
-        self._model.eval()
+        self._model = load_silero_model()
 
         self._speech_buffer = []
         self._confidence_history = []  # per-chunk confidence, synced with _speech_buffer
