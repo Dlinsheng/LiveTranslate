@@ -1,6 +1,13 @@
 @echo off
-cd /d "%~dp0"
+cd /d "%~dp0" || exit /b 1
 set PATH=%LOCALAPPDATA%\Microsoft\WinGet\Links;%PATH%
+
+if not exist "main.py" (
+    echo [ERROR] main.py not found in %CD%.
+    echo.
+    pause
+    exit /b 1
+)
 
 if not exist ".venv\Scripts\python.exe" (
     echo [ERROR] Virtual environment not found.
@@ -18,10 +25,19 @@ if not exist ".venv\.livetranslate-ready" (
     exit /b 1
 )
 
+if /i "%~1"=="--console" goto console
+if not exist ".venv\Scripts\pythonw.exe" goto console
+start "" ".venv\Scripts\pythonw.exe" main.py
+if errorlevel 1 goto console
+exit /b 0
+
+:console
 echo Starting LiveTranslate...
 .venv\Scripts\python.exe main.py
-if errorlevel 1 (
+set "EXIT_CODE=%errorlevel%"
+if not "%EXIT_CODE%"=="0" (
     echo.
     echo [ERROR] LiveTranslate exited with an error.
     pause
+    exit /b %EXIT_CODE%
 )

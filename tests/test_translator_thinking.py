@@ -80,6 +80,61 @@ def test_official_openai_endpoint_sends_no_thinking_param(monkeypatch):
     assert _extra_body(translator) is None
 
 
+# ── OpenCode endpoints ──
+
+
+def test_opencode_deepseek_and_glm_use_nested_thinking_toggle(monkeypatch):
+    ds = _make_translator(
+        monkeypatch,
+        "https://opencode.ai/inference/go/openai/v1/",
+        "deepseek-v4.1-flash-fast",
+    )
+    glm = _make_translator(
+        monkeypatch,
+        "https://opencode.ai/inference/go/openai/v1/",
+        "glm-5.3",
+    )
+
+    assert _extra_body(ds) == {"thinking": {"type": "disabled"}}
+    assert _extra_body(glm) == {"thinking": {"type": "disabled"}}
+
+
+def test_opencode_other_models_use_reasoning_effort_none(monkeypatch):
+    for api_base, model in (
+        ("https://opencode.ai/inference/go/openai/v1/", "kimi-k3"),
+        ("https://opencode.ai/inference/go/openai/v1/", "minimax-m3"),
+        ("https://opencode.ai/inference/go/openai/v1/", "qwen3.8-flash"),
+        ("https://opencode.ai/zen/go/v1", "custom-alias"),
+    ):
+        translator = _make_translator(monkeypatch, api_base, model)
+        assert _extra_body(translator) == {"reasoning_effort": "none"}
+
+
+def test_opencode_explicit_styles_override_auto_detection(monkeypatch):
+    off = _make_translator(
+        monkeypatch,
+        "https://opencode.ai/inference/go/openai/v1/",
+        "deepseek-v4.1-flash-fast",
+        thinking_style="off",
+    )
+    ds = _make_translator(
+        monkeypatch,
+        "https://opencode.ai/inference/go/openai/v1/",
+        "custom-alias",
+        thinking_style="deepseek",
+    )
+    oai = _make_translator(
+        monkeypatch,
+        "https://opencode.ai/inference/go/openai/v1/",
+        "deepseek-v4.1-flash-fast",
+        thinking_style="openai",
+    )
+
+    assert _extra_body(off) is None
+    assert _extra_body(ds) == {"thinking": {"type": "disabled"}}
+    assert _extra_body(oai) == {"reasoning_effort": "none"}
+
+
 # ── explicit styles ──
 
 

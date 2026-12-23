@@ -66,12 +66,14 @@ def run_benchmark(models, source_lang, target_lang, timeout_s, prompt, result_ca
     def _test_model(m):
         name = m["name"]
         lines = [f"Model: {name}", f"  {'─' * 50}"]
+        client = None
         try:
             client = make_openai_client(
                 m["api_base"],
                 m["api_key"],
                 proxy=m.get("proxy", "none"),
                 timeout=timeout_s,
+                extra_headers=m.get("extra_headers"),
             )
             inference_lock = local_inference_lock(m["api_base"]) or nullcontext()
             ttfts = []
@@ -117,7 +119,7 @@ def run_benchmark(models, source_lang, target_lang, timeout_s, prompt, result_ca
                         )
                         total_ms = (time.perf_counter() - t0) * 1000
                         ttft = total_ms
-                        result_text = resp.choices[0].message.content.strip()
+                        result_text = (resp.choices[0].message.content or "").strip()
 
                 ttfts.append(ttft)
                 totals.append(total_ms)
@@ -157,6 +159,9 @@ def run_benchmark(models, source_lang, target_lang, timeout_s, prompt, result_ca
                 "std_total": 0,
                 "error": err_msg,
             }
+        finally:
+            if client is not None:
+                client.close()
 
     def _run_all():
         results = []

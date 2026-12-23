@@ -1,4 +1,4 @@
-# LiveTranslate - Portable release builder
+﻿# LiveTranslate - Portable release builder
 # Produces a self-contained zip that runs without a system Python install.
 # First launch uses a bundled uv to fetch Python 3.12 + GPU-aware dependencies.
 
@@ -40,6 +40,36 @@ foreach ($d in $DropList) {
     $p = Join-Path $Stage $d
     if (Test-Path $p) { Remove-Item -Recurse -Force $p }
 }
+
+$RequiredFiles = @(
+    "main.py",
+    "edge_tab_extension\manifest.json",
+    "edge_tab_extension\background.js",
+    "edge_tab_extension\offscreen.js",
+    "edge_tab_extension\popup.js",
+    "edge_tab_extension\permissions.html",
+    "edge_tab_extension\permissions.js"
+)
+foreach ($req in $RequiredFiles) {
+    if (-not (Test-Path (Join-Path $Stage $req))) {
+        throw "Missing required file in staged archive: $req (commit new files before building)"
+    }
+}
+
+$ForbiddenPaths = @(
+    ".agent-bridge",
+    "user_settings.json",
+    "user_settings.tmp",
+    ".venv",
+    "models",
+    "logs",
+    "transcripts"
+)
+foreach ($forb in $ForbiddenPaths) {
+    if (Test-Path (Join-Path $Stage $forb)) {
+        throw "Forbidden file or directory found in staged archive: $forb"
+    }
+}
 Write-Ok "Source exported"
 
 # ── 3. Download and bundle uv ──
@@ -58,7 +88,13 @@ Write-Ok ("Bundled " + (& $UvExe --version))
 Write-Step "Writing launcher..."
 $StartBat = @'
 @echo off
-cd /d "%~dp0"
+cd /d "%~dp0" || exit /b 1
+if not exist "main.py" (
+    echo [ERROR] main.py not found in %CD%.
+    echo.
+    pause
+    exit /b 1
+)
 if not exist ".venv\Scripts\python.exe" goto setup
 if not exist ".venv\.livetranslate-ready" goto setup
 goto launch
@@ -74,12 +110,21 @@ goto launch
     )
 
 :launch
+if /i "%~1"=="--console" goto console
+if not exist ".venv\Scripts\pythonw.exe" goto console
+start "" ".venv\Scripts\pythonw.exe" main.py
+if errorlevel 1 goto console
+exit /b 0
+
+:console
 echo Starting LiveTranslate...
 .venv\Scripts\python.exe main.py
-if errorlevel 1 (
+set "EXIT_CODE=%errorlevel%"
+if not "%EXIT_CODE%"=="0" (
     echo.
     echo [ERROR] LiveTranslate exited with an error.
     pause
+    exit /b %EXIT_CODE%
 )
 '@
 Set-Content -Path (Join-Path $Stage "start.bat") -Value $StartBat -Encoding ASCII

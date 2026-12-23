@@ -1,7 +1,9 @@
 import json
 import logging
+import re
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from concurrent.futures import CancelledError
 from contextlib import closing, contextmanager
@@ -131,18 +133,149 @@ PROMPT_PRESETS = {
 }
 
 
+OPENCODE_USER_AGENT = "LiveTranslate/1.0"
+
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_HEADER_VALUE_RE = re.compile(r"^[\t\x20-\x7e]*$")
+_RESERVED_HEADERS = frozenset(
+    {
+        "authorization",
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+    }
+)
+
+
+def is_opencode_endpoint(api_base) -> bool:
+    try:
+        url = urlsplit(str(api_base or "").strip())
+    except ValueError:
+        return False
+    host = (url.hostname or "").lower().rstrip(".")
+    return host == "opencode.ai" or host.endswith(".opencode.ai")
+
+
+def new_opencode_session_id() -> str:
+    return f"ses_{uuid.uuid4().hex}"
+
+
+def _validate_header_entry(key, value) -> tuple[bool, tuple[str, str] | str]:
+    if not isinstance(key, str) or not isinstance(value, str):
+        return False, "extra_headers must map non-empty strings to strings"
+    name = key.strip()
+    if not name or not _HEADER_NAME_RE.match(name):
+        return False, f"Invalid HTTP header name: {key!r}"
+    lower = name.lower()
+    if lower in _RESERVED_HEADERS:
+        return False, f"Reserved HTTP header cannot be overridden: {name}"
+    if not _HEADER_VALUE_RE.match(value):
+        return (
+            False,
+            f"HTTP header '{name}' value must contain only printable ASCII characters",
+        )
+    if lower == "x-opencode-session" and not value.strip():
+        return False, "x-opencode-session header must not be empty"
+    return True, (name, value)
+
+
+def validate_extra_headers(headers) -> tuple[bool, dict | str]:
+    """Validate a user-supplied extra_headers mapping.
+
+    Returns (True, cleaned_dict) on success or (False, error_message) on failure.
+    """
+    if headers is None:
+        return True, {}
+    if not isinstance(headers, dict):
+        return False, "extra_headers must be a JSON object"
+    cleaned = {}
+    canonical_keys = {}
+    for k, v in headers.items():
+        ok, res = _validate_header_entry(k, v)
+        if not ok:
+            return False, res
+        name, val = res
+        lower = name.lower()
+        old_name = canonical_keys.get(lower)
+        if old_name is not None and old_name != name:
+            del cleaned[old_name]
+        canonical_keys[lower] = name
+        cleaned[name] = val
+    return True, cleaned
+
+
+def _sanitize_extra_headers(extra_headers) -> dict:
+    """Return a clean dict of valid extra_headers, warning and skipping invalid entries."""
+    if not extra_headers:
+        return {}
+    if not isinstance(extra_headers, dict):
+        log.warning("Ignoring non-dict extra_headers configuration")
+        return {}
+    cleaned = {}
+    canonical_keys = {}
+    for k, v in extra_headers.items():
+        ok, res = _validate_header_entry(k, v)
+        if not ok:
+            log.warning(f"Ignoring invalid extra_headers entry: {res}")
+            continue
+        name, val = res
+        lower = name.lower()
+        old_name = canonical_keys.get(lower)
+        if old_name is not None and old_name != name:
+            del cleaned[old_name]
+        canonical_keys[lower] = name
+        cleaned[name] = val
+    return cleaned
+
+
+def build_default_headers(api_base, extra_headers=None, session_id=None) -> dict:
+    merged = {}
+    canonical_keys = {}
+
+    def _put(key, value):
+        name = str(key).strip()
+        if not name or value is None:
+            return
+        lower = name.lower()
+        if lower == "user-agent":
+            # OpenAI SDK merges default_headers case-sensitively with its own "User-Agent".
+            name = "User-Agent"
+        old_name = canonical_keys.get(lower)
+        if old_name is not None and old_name != name:
+            del merged[old_name]
+        canonical_keys[lower] = name
+        merged[name] = str(value)
+
+    if is_opencode_endpoint(api_base):
+        _put("User-Agent", OPENCODE_USER_AGENT)
+        _put("x-opencode-session", session_id or new_opencode_session_id())
+
+    for k, v in _sanitize_extra_headers(extra_headers).items():
+        _put(k, v)
+
+    return merged
+
+
 def make_openai_client(
-    api_base: str, api_key: str, proxy: str = "none", timeout=None
+    api_base: str,
+    api_key: str,
+    proxy: str = "none",
+    timeout=None,
+    extra_headers=None,
 ) -> OpenAI:
     kwargs = {"base_url": api_base, "api_key": api_key}
     if timeout is not None:
         kwargs["timeout"] = httpx.Timeout(timeout, connect=5.0)
+    default_headers = build_default_headers(api_base, extra_headers=extra_headers)
+    if default_headers:
+        kwargs["default_headers"] = default_headers
     if proxy == "system":
-        pass
+        kwargs["http_client"] = httpx.Client(trust_env=True, follow_redirects=False)
     elif proxy in ("none", "", None):
-        kwargs["http_client"] = httpx.Client(trust_env=False)
+        kwargs["http_client"] = httpx.Client(trust_env=False, follow_redirects=False)
     else:
-        kwargs["http_client"] = httpx.Client(proxy=proxy)
+        kwargs["http_client"] = httpx.Client(proxy=proxy, follow_redirects=False)
     return OpenAI(**kwargs)
 
 
@@ -168,7 +301,7 @@ _OVERRIDE_KEYS = (
 #   deepseek: DeepSeek API, Volcano Ark, Zhipu GLM (nested thinking object)
 #   qwen:     DashScope/Model Studio, SiliconFlow (flat enable_thinking)
 #   vllm:     self-hosted vLLM/SGLang (chat template kwarg)
-#   openai:   OpenAI GPT-5.1+/Grok 4.3+ (reasoning_effort=none)
+#   openai:   OpenAI GPT-5.1+/Grok 4.3+/OpenCode Go/Zen (reasoning_effort=none)
 #   off:      send nothing (non-thinking models, LM Studio, Ollama /v1)
 THINKING_STYLES = ("auto", "deepseek", "qwen", "vllm", "openai", "off")
 
@@ -191,6 +324,8 @@ def resolve_thinking_style(style, api_base, model) -> str:
         m in endpoint for m in _NESTED_THINKING_ENDPOINTS
     ):
         return "deepseek"
+    if is_opencode_endpoint(api_base):
+        return "openai"
     if any(m in endpoint for m in _PARAMLESS_ENDPOINTS):
         return "off"
     return "qwen"
@@ -230,9 +365,24 @@ class Translator:
         overrides=None,
         extra_body=None,
         thinking_style=None,
+        extra_headers=None,
     ):
-        self._client = make_openai_client(api_base, api_key, proxy, timeout=timeout)
+        self._extra_headers = _sanitize_extra_headers(extra_headers)
+        self._client = make_openai_client(
+            api_base,
+            api_key,
+            proxy,
+            timeout=timeout,
+            extra_headers=self._extra_headers or None,
+        )
         self._api_base = api_base or ""
+        if is_opencode_endpoint(api_base):
+            log.info("Translator: OpenCode headers enabled")
+        if self._extra_headers:
+            header_keys = [
+                str(k).strip() for k in self._extra_headers.keys() if str(k).strip()
+            ]
+            log.info(f"Translator extra_headers keys: {header_keys}")
         self._local_lock = local_inference_lock(api_base)
         self._cancelled = threading.Event()
         self._no_system_role = no_system_role
@@ -286,6 +436,21 @@ class Translator:
         self._timeout = timeout
         self._client = self._client.copy(timeout=timeout)
 
+    def reset_session(self):
+        if not is_opencode_endpoint(self._api_base):
+            return
+        if any(
+            str(k).strip().lower() == "x-opencode-session"
+            for k in self._extra_headers
+        ):
+            return
+        if not hasattr(self._client, "copy"):
+            return
+        headers = build_default_headers(
+            self._api_base, extra_headers=self._extra_headers
+        )
+        self._client = self._client.copy(default_headers=headers)
+
     def set_context_turns(self, n: int):
         self._context_turns = n
         if n == 0:
@@ -321,6 +486,7 @@ class Translator:
         t._timeout = self._timeout
         t._overrides = dict(self._overrides)
         t._extra_body = dict(self._extra_body)
+        t._extra_headers = dict(self._extra_headers)
         t._system_prompt_template = self._system_prompt_template
         t._context_turns = 0
         t._history = []

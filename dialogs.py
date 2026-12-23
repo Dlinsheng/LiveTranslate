@@ -883,6 +883,14 @@ class ModelEditDialog(QDialog):
         self._adv_extra_body.setFixedHeight(70)
         adv_layout.addRow(t("label_extra_body"), self._adv_extra_body)
 
+        self._adv_extra_headers = QTextEdit()
+        self._adv_extra_headers.setPlaceholderText(
+            '{"User-Agent": "LiveTranslate/1.0"}'
+        )
+        self._adv_extra_headers.setToolTip(t("extra_headers_hint"))
+        self._adv_extra_headers.setFixedHeight(70)
+        adv_layout.addRow(t("label_extra_headers"), self._adv_extra_headers)
+
         content_layout.addWidget(adv_group)
         root.addWidget(make_scroll_area(content), 1)
 
@@ -930,6 +938,14 @@ class ModelEditDialog(QDialog):
                     )
                 except (TypeError, ValueError):
                     pass
+            extra_headers = model_data.get("extra_headers")
+            if extra_headers:
+                try:
+                    self._adv_extra_headers.setPlainText(
+                        json.dumps(extra_headers, ensure_ascii=False, indent=2)
+                    )
+                except (TypeError, ValueError):
+                    pass
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -968,11 +984,33 @@ class ModelEditDialog(QDialog):
             return False, "extra_body must be a JSON object"
         return True, data
 
+    def _parse_extra_headers(self):
+        """Return (ok, data_or_error_msg). Empty text → (True, None)."""
+        from translator import validate_extra_headers
+
+        text = self._adv_extra_headers.toPlainText().strip()
+        if not text:
+            return True, None
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as e:
+            return False, f"{e}"
+        ok, result = validate_extra_headers(data)
+        if not ok:
+            return False, result
+        return True, result or None
+
     def _on_accept(self):
         ok, _ = self._parse_extra_body()
         if not ok:
             QMessageBox.warning(
                 self, t("error_title"), t("extra_body_invalid")
+            )
+            return
+        ok, _ = self._parse_extra_headers()
+        if not ok:
+            QMessageBox.warning(
+                self, t("error_title"), t("extra_headers_invalid")
             )
             return
         self.accept()
@@ -1021,6 +1059,9 @@ class ModelEditDialog(QDialog):
         ok, data = self._parse_extra_body()
         if ok and data:
             result["extra_body"] = data
+        ok, headers_data = self._parse_extra_headers()
+        if ok and headers_data:
+            result["extra_headers"] = headers_data
         return result
 
 

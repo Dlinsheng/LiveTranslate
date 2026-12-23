@@ -1,3 +1,4 @@
+import copy
 import json
 import logging
 import os
@@ -93,6 +94,20 @@ def _save_settings(settings: dict):
         log.warning(f"Failed to save settings: {e}")
 
 
+def _default_model_from_config(config: dict) -> dict:
+    tc = config["translation"]
+    model = {
+        "name": f"{tc['model']}",
+        "api_base": tc["api_base"],
+        "api_key": tc["api_key"],
+        "model": tc["model"],
+    }
+    extra_headers = tc.get("extra_headers")
+    if isinstance(extra_headers, dict) and extra_headers:
+        model["extra_headers"] = copy.deepcopy(extra_headers)
+    return model
+
+
 class ControlPanel(QWidget):
     """Settings and monitoring panel."""
 
@@ -141,28 +156,13 @@ class ControlPanel(QWidget):
                 "whisper_pad_seconds": config["asr"].get(
                     "whisper_pad_seconds", 0.5
                 ),
-                "models": [
-                    {
-                        "name": f"{tc['model']}",
-                        "api_base": tc["api_base"],
-                        "api_key": tc["api_key"],
-                        "model": tc["model"],
-                    }
-                ],
+                "models": [_default_model_from_config(config)],
                 "active_model": 0,
                 "hub": "ms",
             }
 
         if "models" not in self._current_settings:
-            tc = config["translation"]
-            self._current_settings["models"] = [
-                {
-                    "name": f"{tc['model']}",
-                    "api_base": tc["api_base"],
-                    "api_key": tc["api_key"],
-                    "model": tc["model"],
-                }
-            ]
+            self._current_settings["models"] = [_default_model_from_config(config)]
             self._current_settings["active_model"] = 0
 
         self._current_settings.setdefault(
@@ -1459,7 +1459,10 @@ class ControlPanel(QWidget):
             for name, path in entries:
                 size = dir_size(path)
                 results.append((name, str(path), size))
-            self._cache_result.emit(results)
+            try:
+                self._cache_result.emit(results)
+            except RuntimeError:
+                pass
 
         threading.Thread(target=_scan, daemon=True).start()
 
@@ -1682,7 +1685,7 @@ class ControlPanel(QWidget):
         models = self._current_settings.get("models", [])
         if row < 0 or row >= len(models):
             return
-        dup = dict(models[row])
+        dup = copy.deepcopy(models[row])
         dup["name"] = dup["name"] + " (copy)"
         models.append(dup)
         self._refresh_model_list()

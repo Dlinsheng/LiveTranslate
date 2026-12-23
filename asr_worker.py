@@ -1,9 +1,23 @@
 import gc
 import inspect
 import logging
+import os
 import sys
 import traceback
 from typing import Any
+
+def _ensure_stdio() -> bool:
+    has_console = (
+        sys.stdout is not None and getattr(sys.stdout, "name", None) != os.devnull
+    )
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    return has_console
+
+
+_ensure_stdio()
 
 import numpy as np
 
@@ -11,12 +25,16 @@ log = logging.getLogger("LiveTranslate.ASRWorker")
 
 
 def _setup_logging():
+    has_console = _ensure_stdio()
     if logging.getLogger().handlers:
         return
-    handler = logging.StreamHandler(sys.stdout)
-    handler.setFormatter(
-        logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-    )
+    if has_console:
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+        )
+    else:
+        handler = logging.NullHandler()
     logging.basicConfig(level=logging.INFO, handlers=[handler])
     logging.getLogger("LiveTranslate").setLevel(logging.DEBUG)
 

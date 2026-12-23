@@ -3,14 +3,65 @@ LiveTranslate - Phase 0 Prototype
 Real-time audio translation using WASAPI loopback + faster-whisper + LLM.
 """
 
-import sys
-import signal
-import logging
-import threading
-import queue
 import gc
+import logging
+import os
+import queue
+import signal
+import sys
+import threading
+import time
+import traceback
 from concurrent.futures import CancelledError, ThreadPoolExecutor
-from openai import APIError
+from datetime import datetime
+from pathlib import Path
+
+_WINDOWLESS = sys.stdout is None or sys.stderr is None
+
+
+def _ensure_stdio() -> bool:
+    has_console = (
+        sys.stdout is not None and getattr(sys.stdout, "name", None) != os.devnull
+    )
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    return has_console
+
+
+def _write_fallback_crash_log(exc: BaseException) -> Path | None:
+    try:
+        log_dir = Path(__file__).parent / "logs"
+        log_dir.mkdir(exist_ok=True)
+        log_file = log_dir / f"livetrans_crash_{datetime.now():%Y%m%d_%H%M%S}.log"
+        tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        log_file.write_text(
+            f"{datetime.now():%Y-%m-%d %H:%M:%S} [CRITICAL] Fatal startup error\n{tb}",
+            encoding="utf-8",
+        )
+        return log_file
+    except Exception:
+        return None
+
+
+def _show_startup_error(exc: BaseException, log_path: Path | None = None):
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        log_target = log_path or (Path(__file__).parent / "logs")
+        message = (
+            f"LiveTranslate failed to start:\n{exc}\n\n"
+            f"See logs in:\n{log_target}"
+        )
+        ctypes.windll.user32.MessageBoxW(0, message, "LiveTranslate", 0x10)
+    except Exception:
+        pass
+
+
+_ensure_stdio()
 
 # Whisper 在纯静音/音乐段上会「幻听」出的固定短语。整段输出恰好是其中之一时才判噪声；
 # 不要用「长度短」当判据——短≠噪声，音声里大量真台词本身就是「ん…」「ちゅっ…」这种长度。
@@ -18,90 +69,99 @@ _NOISE_HALLUCINATIONS = frozenset({
     "ごちそう", "ベース", "ご視聴ありがとうございました", "チャンネル登録",
     "おやすみなさい", "おめでとうございます", "お待たせしました",
 })
-import yaml
-import time
-import numpy as np
-from pathlib import Path
-from datetime import datetime
 
-from model_manager import (
-    DEFAULT_FUNASR_MODEL,
-    apply_cache_env,
-    funasr_display_name,
-    funasr_supports_padding,
-    get_missing_models,
-    is_asr_cached,
-    ASR_DISPLAY_NAMES,
-    MODELS_DIR,
-    local_faster_whisper_display_name,
-    migrate_funasr_settings,
-    normalize_asr_engine_selection,
-    normalize_funasr_model_key,
-    resolve_custom_whisper_model,
-)
+try:
+    from openai import APIError
+    import yaml
+    import numpy as np
 
-# Set cache env BEFORE importing torch so TORCH_HOME is respected
-apply_cache_env()
+    from model_manager import (
+        DEFAULT_FUNASR_MODEL,
+        apply_cache_env,
+        funasr_display_name,
+        funasr_supports_padding,
+        get_missing_models,
+        is_asr_cached,
+        ASR_DISPLAY_NAMES,
+        MODELS_DIR,
+        local_faster_whisper_display_name,
+        migrate_funasr_settings,
+        normalize_asr_engine_selection,
+        normalize_funasr_model_key,
+        resolve_custom_whisper_model,
+    )
 
-import os
+    # Set cache env BEFORE importing torch so TORCH_HOME is respected
+    apply_cache_env()
 
-# torch must be imported before PyQt6 to avoid DLL conflicts on Windows
-import torch  # noqa: F401
+    # torch must be imported before PyQt6 to avoid DLL conflicts on Windows
+    import torch  # noqa: F401
 
-from audio_capture import AudioCapture
-from vad_processor import VADProcessor
-from asr_client import ASRClient, ASRWorkerError, ASRWorkerExited, ASRWorkerTimeout
-from translator import Translator, RepetitionError
-from transcript_writer import TranscriptWriter
-from tts_engine import TTSManager, load_tts_settings, resolve_tts_profile
+    from audio_capture import AudioCapture
+    from vad_processor import VADProcessor
+    from asr_client import ASRClient, ASRWorkerError, ASRWorkerExited, ASRWorkerTimeout
+    from translator import Translator, RepetitionError
+    from transcript_writer import TranscriptWriter
+    from tts_engine import TTSManager, load_tts_settings, resolve_tts_profile
 
-from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QMenu, QDialog, QMessageBox
-from PyQt6.QtGui import (
-    QAction,
-    QActionGroup,
-    QIcon,
-    QPixmap,
-    QPainter,
-    QColor,
-    QFont,
-    QFontDatabase,
-)
-from PyQt6.QtCore import QObject, QTimer, Qt, pyqtSignal, pyqtSlot
+    from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QMenu, QDialog, QMessageBox
+    from PyQt6.QtGui import (
+        QAction,
+        QActionGroup,
+        QIcon,
+        QPixmap,
+        QPainter,
+        QColor,
+        QFont,
+        QFontDatabase,
+    )
+    from PyQt6.QtCore import QObject, QTimer, Qt, pyqtSignal, pyqtSlot
 
-from subtitle_overlay import SubtitleOverlay
-from subtitle_window import SubtitleWindow
-from log_window import LogWindow
-from control_panel import (
-    ControlPanel,
-    SETTINGS_FILE,
-    _load_saved_settings,
-    _save_settings,
-)
-from dialogs import (
-    SetupWizardDialog,
-    ModelDownloadDialog,
-    _ModelLoadDialog,
-)
-from i18n import t, set_lang, LANGUAGES, COMMON_LANG_CODES
+    from subtitle_overlay import SubtitleOverlay
+    from subtitle_window import SubtitleWindow
+    from log_window import LogWindow
+    from control_panel import (
+        ControlPanel,
+        SETTINGS_FILE,
+        _load_saved_settings,
+        _save_settings,
+    )
+    from dialogs import (
+        SetupWizardDialog,
+        ModelDownloadDialog,
+        _ModelLoadDialog,
+    )
+    from i18n import t, set_lang, LANGUAGES, COMMON_LANG_CODES
+except Exception as _import_exc:
+    if __name__ == "__main__":
+        _crash_log = _write_fallback_crash_log(_import_exc)
+        if _WINDOWLESS:
+            _show_startup_error(_import_exc, _crash_log)
+        sys.exit(1)
+    raise
 
 _NO_PENDING = object()
 
 
 def setup_logging():
+    has_console = _ensure_stdio()
     log_dir = Path(__file__).parent / "logs"
     log_dir.mkdir(exist_ok=True)
     log_file = log_dir / f"livetrans_{datetime.now():%Y%m%d_%H%M%S}.log"
 
     file_handler = logging.FileHandler(log_file, encoding="utf-8")
     file_handler.setLevel(logging.DEBUG)
-    console_handler = logging.StreamHandler(sys.stdout)
-    console_handler.setLevel(logging.INFO)
 
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     file_handler.setFormatter(fmt)
-    console_handler.setFormatter(fmt)
+    handlers = [file_handler]
+    if has_console:
+        console_handler = logging.StreamHandler(sys.stdout)
+        console_handler.setLevel(logging.INFO)
+        console_handler.setFormatter(fmt)
+        handlers.append(console_handler)
 
-    logging.basicConfig(level=logging.DEBUG, handlers=[file_handler, console_handler])
+    logging.basicConfig(level=logging.DEBUG, handlers=handlers)
 
     for noisy in (
         "httpcore",
@@ -238,6 +298,7 @@ class LiveTranslateApp(QObject):
             temperature=config["translation"]["temperature"],
             streaming=config["translation"]["streaming"],
             system_prompt=config["translation"].get("system_prompt"),
+            extra_headers=config["translation"].get("extra_headers"),
         )
         self._translator.set_context_turns(
             config["translation"].get("context_window", 0)
@@ -582,6 +643,7 @@ class LiveTranslateApp(QObject):
             timeout=timeout,
             overrides=model_config.get("overrides"),
             extra_body=model_config.get("extra_body"),
+            extra_headers=model_config.get("extra_headers"),
         )
         context_turns = model_config.get(
             "context_turns", self._config["translation"].get("context_window", 0)
@@ -1204,7 +1266,9 @@ class LiveTranslateApp(QObject):
                     cost,
                 )
             if translated:
-                self._publish_translated_text(msg_id, text, source_lang, translated, extra_langs)
+                self._publish_translated_text(
+                    msg_id, text, source_lang, translated, extra_langs, translator=translator
+                )
         except CancelledError:
             self._transcript.finalize_no_translation(msg_id)
         except RepetitionError:
@@ -1223,7 +1287,9 @@ class LiveTranslateApp(QObject):
             if self._overlay:
                 self._overlay.update_translation(msg_id, f"[error: {e}]", 0)
 
-    def _publish_translated_text(self, msg_id, text, source_lang, translated, extra_langs):
+    def _publish_translated_text(
+        self, msg_id, text, source_lang, translated, extra_langs, translator=None
+    ):
         settings = self._tts_settings
         sync = settings["tts_enabled"] and settings["tts_sync_subtitle"]
         if not sync:
@@ -1232,7 +1298,9 @@ class LiveTranslateApp(QObject):
         # Assemble all subtitle lines before queuing synced speech.
         translations = {self._target_language: translated}
         if extra_langs:
-            self._translate_extra_langs(text, source_lang, extra_langs, translations)
+            self._translate_extra_langs(
+                text, source_lang, extra_langs, translations, translator=translator
+            )
         if not sync:
             self._subtitle_ready.emit(text, translations, False)
             return
@@ -1260,13 +1328,17 @@ class LiveTranslateApp(QObject):
         if self._subwin and self._subwin.isVisible():
             self._subwin.update_text(text, translations, immediate=immediate)
 
-    def _translate_extra_langs(self, text, source_lang, extra_langs, tl_dict):
+    def _translate_extra_langs(
+        self, text, source_lang, extra_langs, tl_dict, translator=None
+    ):
         """Translate into additional languages for subtitle window (parallel)."""
         from concurrent.futures import as_completed
 
+        base_translator = translator if translator is not None else self._translator
+
         def _do_translate(lang):
-            translator = self._translator.with_target_language(lang)
-            return lang, translator.translate(text, source_lang)
+            cloned = base_translator.with_target_language(lang)
+            return lang, cloned.translate(text, source_lang)
 
         futures = []
         for lang in extra_langs:
@@ -1297,6 +1369,7 @@ class LiveTranslateApp(QObject):
             return
         if self._stopped:
             self._translator.resume_local_requests()
+            self._translator.reset_session()
             self._tts = TTSManager()
             self._apply_tts_profile()
             self._extra_tl_executor = ThreadPoolExecutor(max_workers=8)
@@ -1962,7 +2035,7 @@ def main():
         dlg = ModelEditDialog(None, {
             "name": "hunyuan-mt-chimera-7b",
             "api_base": "http://127.0.0.1:1234/v1",
-            "api_key": "sk-lm-tHzDfNGm:dgxlip7eebn3HIMxivqN",
+            "api_key": "lm-studio",
             "model": "hunyuan-mt-chimera-7b",
         })
         dlg.setWindowTitle(t("setup_api_title"))
@@ -2507,4 +2580,14 @@ if __name__ == "__main__":
     import multiprocessing as _multiprocessing
 
     _multiprocessing.freeze_support()
-    main()
+    try:
+        main()
+    except Exception as _exc:
+        _crash_log = None
+        if logging.getLogger().handlers:
+            log.critical("Fatal startup error", exc_info=True)
+        else:
+            _crash_log = _write_fallback_crash_log(_exc)
+        if _WINDOWLESS:
+            _show_startup_error(_exc, _crash_log)
+        sys.exit(1)

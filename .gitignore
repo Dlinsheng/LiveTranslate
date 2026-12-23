@@ -12,6 +12,8 @@ docs/
 transcripts/
 user_settings.json
 user_settings.json.*
+/user_settings.tmp
+/.agent-bridge/
 
 # IDE
 .vscode/
