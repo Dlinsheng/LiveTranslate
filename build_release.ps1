@@ -89,12 +89,7 @@ Write-Step "Writing launcher..."
 $StartBat = @'
 @echo off
 cd /d "%~dp0" || exit /b 1
-if not exist "main.py" (
-    echo [ERROR] main.py not found in %CD%.
-    echo.
-    pause
-    exit /b 1
-)
+if not exist "main.py" goto missing_main
 if not exist ".venv\Scripts\python.exe" goto setup
 if not exist ".venv\.livetranslate-ready" goto setup
 goto launch
@@ -126,6 +121,13 @@ if not "%EXIT_CODE%"=="0" (
     pause
     exit /b %EXIT_CODE%
 )
+exit /b 0
+
+:missing_main
+echo [ERROR] main.py not found in "%CD%".
+echo.
+pause
+exit /b 1
 '@
 Set-Content -Path (Join-Path $Stage "start.bat") -Value $StartBat -Encoding ASCII
 

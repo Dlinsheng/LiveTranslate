@@ -1,13 +1,8 @@
 @echo off
 cd /d "%~dp0" || exit /b 1
-set PATH=%LOCALAPPDATA%\Microsoft\WinGet\Links;%PATH%
+set "PATH=%LOCALAPPDATA%\Microsoft\WinGet\Links;%PATH%"
 
-if not exist "main.py" (
-    echo [ERROR] main.py not found in %CD%.
-    echo.
-    pause
-    exit /b 1
-)
+if not exist "main.py" goto missing_main
 
 if not exist ".venv\Scripts\python.exe" (
     echo [ERROR] Virtual environment not found.
@@ -41,3 +36,10 @@ if not "%EXIT_CODE%"=="0" (
     pause
     exit /b %EXIT_CODE%
 )
+exit /b 0
+
+:missing_main
+echo [ERROR] main.py not found in "%CD%".
+echo.
+pause
+exit /b 1

@@ -1,5 +1,6 @@
 import io
 import logging
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -69,6 +70,70 @@ def test_start_bat_returns_nonzero_when_main_missing(tmp_path):
     )
     assert proc.returncode == 1
     assert "main.py not found" in proc.stdout.lower()
+
+
+def test_start_bat_handles_parenthesized_directory_without_main(tmp_path):
+    if sys.platform != "win32":
+        return
+    work_dir = tmp_path / "livetranslate(test)"
+    work_dir.mkdir()
+    launcher = work_dir / "start.bat"
+    launcher.write_text(Path("start.bat").read_text(encoding="utf-8"), encoding="ascii")
+    proc = subprocess.run(
+        ["cmd.exe", "/c", "start.bat"],
+        cwd=str(work_dir),
+        input="\n",
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert proc.returncode == 1
+    assert "main.py not found" in proc.stdout.lower()
+    assert proc.stderr == ""
+
+
+def test_start_bat_handles_parenthesized_directory_with_main(tmp_path):
+    if sys.platform != "win32":
+        return
+    work_dir = tmp_path / "livetranslate(test)"
+    work_dir.mkdir()
+    (work_dir / "main.py").write_text("", encoding="utf-8")
+    launcher = work_dir / "start.bat"
+    launcher.write_text(Path("start.bat").read_text(encoding="utf-8"), encoding="ascii")
+    proc = subprocess.run(
+        ["cmd.exe", "/c", "start.bat"],
+        cwd=str(work_dir),
+        input="\n",
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert proc.returncode == 1
+    assert "virtual environment not found" in proc.stdout.lower()
+    assert proc.stderr == ""
+
+
+def test_portable_start_bat_handles_parenthesized_directory_without_main(tmp_path):
+    if sys.platform != "win32":
+        return
+    builder = Path("build_release.ps1").read_bytes().decode("utf-8-sig")
+    match = re.search(r"\$StartBat = @'\r?\n(.*?)\r?\n'@", builder, re.DOTALL)
+    assert match is not None
+    work_dir = tmp_path / "livetranslate(test)"
+    work_dir.mkdir()
+    launcher = work_dir / "start.bat"
+    launcher.write_text(match.group(1) + "\n", encoding="ascii")
+    proc = subprocess.run(
+        ["cmd.exe", "/c", "start.bat"],
+        cwd=str(work_dir),
+        input="\n",
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert proc.returncode == 1
+    assert "main.py not found" in proc.stdout.lower()
+    assert proc.stderr == ""
 
 
 def test_main_ensure_stdio_redirects_none_streams_idempotently(monkeypatch):
