@@ -1,0 +1,90 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>LiveTranslate 输出设备读取授权</title>
+<style>
+  body {
+    font-family: "Microsoft YaHei", "Segoe UI", sans-serif;
+    max-width: 520px;
+    margin: 48px auto;
+    padding: 0 20px;
+    color: #1f2937;
+    line-height: 1.6;
+  }
+  .card {
+    border: 1px solid #e5e7eb;
+    border-radius: 10px;
+    padding: 24px;
+    background: #ffffff;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
+  }
+  h2 { margin: 0 0 12px 0; font-size: 18px; }
+  p { margin: 0 0 12px 0; font-size: 13px; color: #4b5563; }
+  ul { margin: 0 0 16px 0; padding-left: 20px; font-size: 13px; color: #4b5563; }
+  .actions { display: flex; gap: 10px; margin-top: 16px; }
+  button {
+    padding: 8px 16px;
+    font-size: 13px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  #grantBtn {
+    background: #3c82f0;
+    color: #fff;
+    border: none;
+  }
+  #grantBtn:disabled { opacity: 0.6; cursor: not-allowed; }
+  #closeBtn {
+    background: #f3f4f6;
+    color: #374151;
+    border: 1px solid #d1d5db;
+  }
+  #result {
+    margin-top: 16px;
+    padding: 10px 12px;
+    border-radius: 6px;
+    font-size: 13px;
+    display: none;
+    white-space: pre-line;
+  }
+  #result.ok {
+    display: block;
+    color: #166534;
+    background: #f0fdf4;
+    border: 1px solid #bbf7d0;
+  }
+  #result.err {
+    display: block;
+    color: #991b1b;
+    background: #fef2f2;
+    border: 1px solid #fecaca;
+  }
+  #deviceList {
+    margin-top: 12px;
+    font-size: 12px;
+    color: #374151;
+    padding-left: 20px;
+    display: none;
+  }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h2>授权读取音频输出设备名称</h2>
+    <p>根据 Edge / Chrome 的浏览器安全限制，扩展需要请求<strong>麦克风权限</strong>，才能列出你电脑上的扬声器、耳机等音频输出设备名称。</p>
+    <ul>
+      <li>本扩展<strong>不会录音</strong>，也不会读取或上传任何麦克风音频。</li>
+      <li>请求麦克风权限后，会<strong>立即关闭临时音频轨道</strong>，仅用于显示输出设备列表。</li>
+      <li>该授权由浏览器保存，你随时可在浏览器扩展或隐私设置中撤销；完成后可以直接关闭此标签页并重新打开扩展弹窗选择设备。</li>
+    </ul>
+    <div class="actions">
+      <button type="button" id="grantBtn">请求麦克风权限并读取设备</button>
+      <button type="button" id="closeBtn">关闭此标签页</button>
+    </div>
+    <div id="result"></div>
+    <ul id="deviceList"></ul>
+  </div>
+  <script src="permissions.js"></script>
+</body>
+</html>

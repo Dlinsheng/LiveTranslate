@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <style>
-  body { font-family: "Microsoft YaHei", "Segoe UI", sans-serif; width: 360px; margin: 0; padding: 12px; }
+  body { font-family: "Microsoft YaHei", "Segoe UI", sans-serif; width: 380px; margin: 0; padding: 12px; }
   h3 { margin: 0 0 8px 0; font-size: 14px; }
   #tabs { max-height: 240px; overflow-y: auto; border: 1px solid #ddd; border-radius: 6px; margin-bottom: 8px; }
   .tab { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 1px solid #eee; cursor: pointer; font-size: 12px; }
@@ -11,37 +11,69 @@
   .tab:hover { background: #f3f6ff; }
   .tab .title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .row { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; font-size: 12px; }
-  .row input { width: 80px; }
+  .row input[type="number"] { width: 80px; }
+  .row input[type="range"] { flex: 1; min-width: 100px; }
+  .row input[type="checkbox"] { width: auto; }
+  .row select { flex: 1; min-width: 0; font-size: 12px; padding: 3px 4px; }
+  .row.disabled { opacity: 0.55; }
+  #volumeLabel { min-width: 38px; text-align: right; font-variant-numeric: tabular-nums; }
+  #volumeLabel.boost { color: #b45309; font-weight: 600; }
+  .mini-btn { width: auto; margin: 0; padding: 3px 7px; font-size: 11px; background: #f3f4f6; color: #333; border: 1px solid #d1d5db; border-radius: 4px; cursor: pointer; white-space: nowrap; }
+  .mini-btn:hover { background: #e5e7eb; }
+  .mini-btn:disabled { cursor: not-allowed; opacity: 0.6; }
   button { width: 100%; margin-bottom: 6px; padding: 6px; font-size: 13px; cursor: pointer; }
+  button:disabled { cursor: not-allowed; opacity: 0.65; }
   #start { background: #3c82f0; color: #fff; border: none; border-radius: 6px; }
   #stop { background: #eee; color: #333; border: 1px solid #ccc; border-radius: 6px; }
-  #status { font-size: 12px; color: #555; min-height: 32px; word-break: break-all; }
+  #deviceNotice { font-size: 11px; color: #92400e; background: #fffbeb; border: 1px solid #fde68a; border-radius: 4px; padding: 4px 7px; margin-bottom: 6px; line-height: 1.4; word-break: break-word; }
+  #deviceNotice.ok { color: #166534; background: #f0fdf4; border-color: #bbf7d0; }
+  #deviceNotice.err { color: #991b1b; background: #fef2f2; border-color: #fecaca; }
+  #status { font-size: 12px; color: #555; min-height: 32px; white-space: pre-line; word-break: break-word; }
   #status.ok { color: #1a7f37; }
   #status.err { color: #c0392b; }
+  #playbackInfo { font-size: 11px; color: #374151; background: #f3f6ff; border: 1px solid #dbeafe; border-radius: 4px; padding: 4px 7px; margin-bottom: 6px; line-height: 1.4; word-break: break-word; }
+  #playbackInfo.has-err { color: #991b1b; background: #fef2f2; border-color: #fecaca; }
   .empty { padding: 10px; font-size: 12px; color: #999; text-align: center; }
 </style>
 </head>
 <body>
   <h3>LiveTranslate 标签页音频</h3>
   <div id="tabs"><div class="empty">正在读取标签页…</div></div>
-  <div class="row">
-    <label>WS 端口</label>
+  <div class="row" id="portRow">
+    <label for="port">WS 端口</label>
     <input id="port" type="number" value="8799" min="1" max="65535" />
     <span style="color:#999">默认 8799</span>
   </div>
-  <div class="row">
+  <div class="row" id="playThroughRow">
     <input id="playThrough" type="checkbox" checked />
-    <label for="playThrough">静音标签页，改由扩展回放（48kHz 全质量）</label>
+    <label for="playThrough">静音标签页，改由扩展回放</label>
   </div>
-  <div class="row">
-    <label>耳机音量</label>
-    <input id="volume" type="range" min="0" max="100" value="90" />
+  <div class="row" id="volumeRow">
+    <label for="volume">耳机音量</label>
+    <input id="volume" type="range" min="0" max="150" step="1" value="90" />
     <span id="volumeLabel">90%</span>
+    <button type="button" id="resetVolume" class="mini-btn" title="恢复 100%">100%</button>
   </div>
-  <div style="font-size:11px;color:#888;margin-bottom:8px;">默认勾选：捕获时标签页原声由浏览器接管，扩展以 48kHz 全质量回放到耳机（推荐）。取消勾选则捕获期间听不到标签页声音（仅出字幕）。</div>
+  <div class="row" id="outputModeRow">
+    <label for="outputMode">输出管线</label>
+    <select id="outputMode">
+      <option value="webaudio" selected>Web Audio 直出（推荐，低延迟）</option>
+      <option value="media">媒体元素回放（兼容模式）</option>
+    </select>
+  </div>
+  <div class="row" id="sinkRow">
+    <label for="sinkId">输出设备</label>
+    <select id="sinkId">
+      <option value="">跟随系统默认设备（推荐）</option>
+    </select>
+    <button type="button" id="refreshDevices" class="mini-btn">读取设备</button>
+  </div>
+  <div id="deviceNotice" style="display:none;"></div>
+  <div style="font-size:11px;color:#888;margin-bottom:8px;">0–100% 纯增益直通，超过 100% 启用 2x 过采样防爆音软限幅。默认「Web Audio 直出（推荐，低延迟）」，若遇驱动兼容问题可切换「媒体元素回放（兼容模式）」。取消勾选回放则捕获期间静音（仅出字幕）。</div>
   <button id="start">开始捕获所选标签页</button>
   <button id="stop">停止捕获</button>
   <div id="status"></div>
+  <div id="playbackInfo" style="display:none;"></div>
   <div id="ttsStatus" class="row" style="display:none; color:#0b6e4f; font-size:12px;">TTS 静音中（原声已静音，音频持续传输）</div>
   <script src="popup.js"></script>
 </body>
